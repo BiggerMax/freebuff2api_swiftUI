@@ -138,6 +138,7 @@ private struct ServerStatusView: View {
 /// usage plus service controls, refreshed every few seconds while open.
 struct MenuBarUsageView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
 
     private var todayRequests: Int64 {
         model.accountUsage.reduce(0) { $0 + $1.requestCount }
@@ -216,9 +217,15 @@ struct MenuBarUsageView: View {
             Divider()
 
             HStack {
-                Button("打开主窗口") { NSApp.activate(ignoringOtherApps: true) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Button("打开主窗口") {
+                    // openWindow re-creates a closed window and brings an
+                    // existing one to the front; activate makes the app itself
+                    // the active application so the window ends up on top.
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
                     .buttonStyle(.bordered)

@@ -36,12 +36,14 @@ struct Freebuff2APIApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Freebuff2API") {
+        WindowGroup("Freebuff2API", id: "main") {
             ContentView()
                 .environment(model)
                 .frame(minWidth: 980, minHeight: 640)
                 .task { model.startServer() }
         }
+        .defaultSize(width: 1080, height: 720)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("启动本地服务") { model.startServer() }
