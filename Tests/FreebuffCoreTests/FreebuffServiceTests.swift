@@ -24,13 +24,13 @@ struct FreebuffServiceTests {
         #expect(String(decoding: data, as: UTF8.self).contains("mimo/mimo-v2.5"))
         #expect(String(decoding: data, as: UTF8.self).contains("deepseek/deepseek-v4-flash"))
 
-        let unauthorized = URLRequest(url: URL(string: "http://127.0.0.1:18988/v1/models")!)
-        let (_, unauthorizedResponse) = try await URLSession.shared.data(for: unauthorized)
-        #expect((unauthorizedResponse as? HTTPURLResponse)?.statusCode == 401)
+        let unauthenticated = URLRequest(url: URL(string: "http://127.0.0.1:18988/v1/models")!)
+        let (_, unauthenticatedResponse) = try await URLSession.shared.data(for: unauthenticated)
+        #expect((unauthenticatedResponse as? HTTPURLResponse)?.statusCode == 200)
     }
 
     @Test
-    func customAPIKeyAuthorizesButAuthTokenDoesNot() async throws {
+    func localRequestsDoNotRequireAPIKey() async throws {
         let server = LocalHTTPServer(port: 18986)
         let service = FreebuffService(server: server)
         service.installHTTPHandler()
@@ -39,16 +39,9 @@ struct FreebuffServiceTests {
         defer { Task { await service.stopLocalServer() } }
         try await Task.sleep(for: .milliseconds(100))
 
-        // The Freebuff authToken must never be accepted as the local API key.
-        var withAuthToken = URLRequest(url: URL(string: "http://127.0.0.1:18986/v1/models")!)
-        withAuthToken.setValue("Bearer secret-auth-token-123456", forHTTPHeaderField: "Authorization")
-        let (_, authTokenResponse) = try await URLSession.shared.data(for: withAuthToken)
-        #expect((authTokenResponse as? HTTPURLResponse)?.statusCode == 401)
-
-        // Only the customized local key is accepted.
-        var withCustomKey = URLRequest(url: URL(string: "http://127.0.0.1:18986/v1/models")!)
-        withCustomKey.setValue("Bearer custom-local-key-abcdef", forHTTPHeaderField: "Authorization")
-        let (_, customKeyResponse) = try await URLSession.shared.data(for: withCustomKey)
-        #expect((customKeyResponse as? HTTPURLResponse)?.statusCode == 200)
+        // Local loopback requests work without Authorization.
+        let request = URLRequest(url: URL(string: "http://127.0.0.1:18986/v1/models")!)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
     }
 }

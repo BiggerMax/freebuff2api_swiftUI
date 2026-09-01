@@ -17,13 +17,34 @@ final class AppModel {
 
     var route: Route = .usage
     var serverState: LocalServerState = .stopped
-    var selectedModel = ModelCatalog.local[0].id
+    var selectedModel = ModelCatalog.defaultModelID
+    /// Claude Code 主模型（交互 / 主任务）。
+    var claudeModel: String {
+        didSet { UserDefaults.standard.set(claudeModel, forKey: "cli.claudeModel") }
+    }
+    /// Claude Code 后台快速模型（文件摘要、子代理等轻量任务）。
+    var claudeSmallFastModel: String {
+        didSet { UserDefaults.standard.set(claudeSmallFastModel, forKey: "cli.claudeSmallFastModel") }
+    }
+    /// Codex 主模型（交互 / 主任务）。
+    var codexModel: String {
+        didSet { UserDefaults.standard.set(codexModel, forKey: "cli.codexModel") }
+    }
+    /// Codex 后台快速模型（`model_small_fast`，轻量任务）。
+    var codexSmallFastModel: String {
+        didSet { UserDefaults.standard.set(codexSmallFastModel, forKey: "cli.codexSmallFastModel") }
+    }
+    /// Pi agent 主模型（交互 / 主任务；Pi 无独立的“快速模型”概念）。
+    var piModel: String {
+        didSet { UserDefaults.standard.set(piModel, forKey: "cli.piModel") }
+    }
     var apiKey: String
     var tokenInput = ""
     var tokens: [String]
     var accountDetails: [AccountDetail] = []
     var activeSessions: [ActiveSessionInfo] = []
     var accountUsage: [AccountUsageEntry] = []
+    var premiumQuotas: [FreebuffCore.PremiumQuota] = []
     var notice = ""
     /// Set when the stored local API key was found to be a Freebuff authToken
     /// (or missing/default) and rotated automatically; used to surface a
@@ -36,6 +57,7 @@ final class AppModel {
         case unprotected
     }
 
+    /// 模型目录刷新状态（对齐 workers 的 6 小时动态刷新 + 失败退避）。
     enum ModelCatalogRefreshState: Equatable {
         case idle
         case refreshing
@@ -68,6 +90,19 @@ final class AppModel {
     @ObservationIgnored private let tunnelManager: TunnelManager
     private var publicGateEnabled = false
 
+    // MARK: - 自适应轮询状态
+    /// 防止一轮账号刷新尚未结束时又被并发触发。账号为本地读取、无网络失败，
+    /// 真正的失败重试逻辑位于上游请求链（见 FreebuffCore `makeChatStream`）。
+    @ObservationIgnored private var accountRefreshInFlight = false
+    /// 连续失败的模型目录刷新次数。驱动指数退避（对齐 workers：正常 6 小时，
+    /// 连续失败翻倍退避）。
+    @ObservationIgnored private var catalogRefreshFailures = 0
+
+    /// 模型目录自动轮询的健康间隔（对齐 workers DYNAMIC_MODELS_REFRESH_MS：6 小时）。
+    private static let catalogPollBaseSeconds = 6 * 3600
+    /// 模型目录连续失败时的退避上限。
+    private static let catalogPollMaxBackoff = 12 * 3600
+
     init() {
         let storedTokens = (try? keychain.readTokens()) ?? []
         tokens = storedTokens
@@ -88,6 +123,15 @@ final class AppModel {
         apiKey = key
 
         tokenInput = storedTokens.joined(separator: "\n")
+        // 每个 CLI 工具独立保存主模型 + 后台快速模型；默认主模型与 API 默认
+        // 模型一致（DeepSeek V4 Flash 07/31），快速模型默认取保底模型
+        // （同为 DeepSeek V4 Flash 07/31，unlimited 档额度最宽松，适合后台任务）。
+        let defaultModel = ModelCatalog.defaultModelID
+        claudeModel = UserDefaults.standard.string(forKey: "cli.claudeModel") ?? defaultModel
+        claudeSmallFastModel = UserDefaults.standard.string(forKey: "cli.claudeSmallFastModel") ?? ModelCatalog.fallbackModelID
+        codexModel = UserDefaults.standard.string(forKey: "cli.codexModel") ?? defaultModel
+        codexSmallFastModel = UserDefaults.standard.string(forKey: "cli.codexSmallFastModel") ?? ModelCatalog.fallbackModelID
+        piModel = UserDefaults.standard.string(forKey: "cli.piModel") ?? defaultModel
         namedTunnelEnabled = UserDefaults.standard.bool(forKey: "tunnel.namedMode")
         tunnelNameInput = UserDefaults.standard.string(forKey: "tunnel.namedName") ?? ""
         tunnelHostnameInput = UserDefaults.standard.string(forKey: "tunnel.namedHostname") ?? ""
@@ -208,11 +252,12 @@ final class AppModel {
         activeSessions = await service.activeSessions()
     }
 
-    /// Releases one cached session, identified by its masked token (resolved to
-    /// the full token from the configured pool) and model.
-    func releaseSession(maskedToken: String, model: String) async {
+    /// Releases one account's cached session, identified by its masked token
+    /// (resolved to the full token from the configured pool). One account holds
+    /// at most one session, so no model is needed.
+    func releaseSession(maskedToken: String) async {
         guard let token = tokens.first(where: { AccountPool.maskedID(for: $0) == maskedToken }) else { return }
-        await service.releaseSession(token: token, model: model)
+        await service.releaseSession(token: token)
         await refreshActiveSessions()
     }
 
@@ -300,17 +345,32 @@ final class AppModel {
 
     /// The exact `~/.claude/settings.json` content the one-click button writes.
     var claudeSettingsSnippet: String {
-        configWriter.claudeSettingsContent(apiKey: apiKey, model: selectedModel)
+        configWriter.claudeSettingsContent(apiKey: apiKey, model: claudeModel, smallFastModel: claudeSmallFastModel)
     }
 
     /// The exact `~/.codex/config.toml` content the one-click button writes.
     var codexConfigSnippet: String {
-        configWriter.codexConfigContent(apiKey: apiKey, model: selectedModel)
+        configWriter.codexConfigContent(apiKey: apiKey, model: codexModel, smallFastModel: codexSmallFastModel)
     }
 
     /// The exact `~/.codex/auth.json` content the one-click button writes.
     var codexAuthSnippet: String {
         configWriter.codexAuthContent(apiKey: apiKey)
+    }
+
+    var piModelsPath: String { configWriter.piModelsPath }
+    var piSettingsPath: String { configWriter.piSettingsPath }
+    var piProviderID: String { configWriter.piProviderID }
+
+    /// The exact `~/.pi/agent/models.json` content the one-click button writes
+    /// (a `freebuff` provider listing every available catalog model).
+    var piModelsSnippet: String {
+        configWriter.piModelsContent(apiKey: apiKey, models: ModelCatalog.sortedByGroup())
+    }
+
+    /// The exact `~/.pi/agent/settings.json` content the one-click button writes.
+    var piSettingsSnippet: String {
+        configWriter.piSettingsContent(model: piModel)
     }
 
     /// Fallback shell exports, for terminals that won't pick up the config files.
@@ -321,7 +381,7 @@ final class AppModel {
     @discardableResult
     func configureClaudeCode() -> String {
         do {
-            let message = try configWriter.writeClaudeSettings(apiKey: apiKey, model: selectedModel)
+            let message = try configWriter.writeClaudeSettings(apiKey: apiKey, model: claudeModel, smallFastModel: claudeSmallFastModel)
             notice = message
             return message
         } catch {
@@ -335,11 +395,26 @@ final class AppModel {
     @discardableResult
     func configureCodex() -> String {
         do {
-            let message = try configWriter.writeCodexConfig(apiKey: apiKey, model: selectedModel)
+            let message = try configWriter.writeCodexConfig(apiKey: apiKey, model: codexModel, smallFastModel: codexSmallFastModel)
             notice = message
             return message
         } catch {
             let message = "配置 Codex 失败：\(error.localizedDescription)"
+            notice = message
+            return message
+        }
+    }
+
+    /// One-click Pi: writes/merges `~/.pi/agent/models.json` (Freebuff provider)
+    /// and `~/.pi/agent/settings.json` (default provider/model).
+    @discardableResult
+    func configurePi() -> String {
+        do {
+            let message = try configWriter.writePiConfig(apiKey: apiKey, model: piModel, models: ModelCatalog.sortedByGroup())
+            notice = message
+            return message
+        } catch {
+            let message = "配置 Pi 失败：\(error.localizedDescription)"
             notice = message
             return message
         }
@@ -368,7 +443,7 @@ final class AppModel {
         } catch {
             notice = error.localizedDescription
         }
-        Task { await refreshAccountState() }
+        Task { await syncToService() }
     }
 
     func removeToken(at index: Int) {
@@ -384,7 +459,9 @@ final class AppModel {
         } catch {
             notice = error.localizedDescription
         }
-        Task { await refreshAccountState() }
+        // 必须同步服务端账号池：否则被删账号仍参与轮询，综述计数也不会更新
+        // （对齐 workers：每次请求都重新 parseAccounts，删除即时生效）。
+        Task { await syncToService() }
     }
 
     func clearTokens() {
@@ -395,11 +472,58 @@ final class AppModel {
         } catch {
             notice = error.localizedDescription
         }
-        Task { await refreshAccountState() }
+        Task { await syncToService() }
     }
 
     func refreshAccounts() {
         Task { await refreshAccountState() }
+    }
+
+    // MARK: - 模型目录刷新（对齐 workers 动态模型注册表）
+
+    /// 刷新模型目录（手动按钮路径），失败记录用于自动退避。
+    func refreshModelCatalog() {
+        guard modelCatalogState != .refreshing else { return }
+        Task { @MainActor in await pollModelCatalog(manual: true) }
+    }
+
+    /// 模型目录自动轮询间隔：正常 6 小时，连续失败翻倍退避。
+    var catalogRefreshInterval: Duration {
+        var attempts = Self.catalogPollBaseSeconds
+        let factor = min(catalogRefreshFailures, 3)
+        for step in 0..<factor { attempts *= 2 }
+        return .seconds(min(attempts, Self.catalogPollMaxBackoff))
+    }
+
+    /// 目录已过期（上次成功较早）或从未成功 / 上次刷新失败，需要重新拉取。
+    var modelCatalogIsStale: Bool {
+        guard case .success(let date) = modelCatalogState else { return true }
+        return Date().timeIntervalSince(date) > 300
+    }
+
+    /// 单次模型目录刷新，记录失败状态供自动轮询退避。
+    /// 拉取失败不影响业务：目录保留旧缓存或内置基线。
+    /// 手动触发（`manual: true`）时用 notice 汇报与 freebuff CLI 分组
+    /// （Unlimited / Premium）的同步结果；后台自动轮询保持静默。
+    @MainActor
+    func pollModelCatalog(manual: Bool = false) async {
+        guard modelCatalogState != .refreshing else { return }
+        modelCatalogState = .refreshing
+        do {
+            let models = try await service.refreshModelCatalog()
+            modelCatalogState = .success(Date())
+            catalogRefreshFailures = 0
+            guard manual else { return }
+            let unlimited = models.filter { $0.group == "unlimited" }.count
+            let premium = models.count - unlimited
+            notice = "已同步 freebuff CLI 模型分组：Unlimited \(unlimited) 个 · Premium \(premium) 个"
+        } catch {
+            modelCatalogState = .failed(error.localizedDescription)
+            catalogRefreshFailures += 1
+            if manual {
+                notice = "模型分组同步失败：\(error.localizedDescription)（继续使用当前目录）"
+            }
+        }
     }
 
     func importCredentials() {
@@ -421,25 +545,25 @@ final class AppModel {
         } catch {
             notice = "凭据导入失败：\(error.localizedDescription)"
         }
-        Task { await refreshAccountState() }
+        Task { await syncToService() }
     }
 
     func refreshAccountUsage() {
         Task { await refreshAccountUsageState() }
     }
 
-    /// Re-fetches the model catalog from the upstream repo and swaps it in.
-    func refreshModelCatalog() {
-        guard modelCatalogState != .refreshing else { return }
-        modelCatalogState = .refreshing
-        Task {
-            do {
-                _ = try await service.refreshModelCatalog()
-                modelCatalogState = .success(Date())
-            } catch {
-                modelCatalogState = .failed(error.localizedDescription)
-            }
-        }
+    // MARK: - 账号 / 用量单次刷新（防并发）
+
+    /// 单次账号状态 + 用量刷新，带并发保护：若上一轮仍在进行则直接跳过。
+    /// 菜单栏、用量页和账号页都会触发刷新，这里确保同一时刻只有一轮在跑，
+    /// 避免固定间隔 polling 在慢网络 / 高频入口下互相叠加。
+    @MainActor
+    func refreshAccountsNow() async {
+        guard !accountRefreshInFlight else { return }
+        accountRefreshInFlight = true
+        defer { accountRefreshInFlight = false }
+        await refreshAccountState()
+        await refreshAccountUsageState()
     }
 
     @MainActor
@@ -458,5 +582,6 @@ final class AppModel {
     @MainActor
     private func refreshAccountUsageState() async {
         accountUsage = await service.accountUsageSnapshot()
+        premiumQuotas = await service.premiumQuotaSnapshot()
     }
 }

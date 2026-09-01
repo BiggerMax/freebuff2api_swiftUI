@@ -218,6 +218,13 @@ struct MenuBarUsageView: View {
 
             HStack {
                 Button("打开主窗口") {
+                    // Close the menu-bar extra panel first, otherwise it keeps
+                    // floating above the main window. The panel sits above
+                    // .normal level (statusBar/popUpMenu), so close every
+                    // visible window above .normal.
+                    for window in NSApp.windows where window.isVisible && window.level > .normal {
+                        window.orderOut(nil)
+                    }
                     // openWindow re-creates a closed window and brings an
                     // existing one to the front; activate makes the app itself
                     // the active application so the window ends up on top.
@@ -235,12 +242,10 @@ struct MenuBarUsageView: View {
         .padding(16)
         .frame(width: 390)
         .task {
-            model.refreshAccounts()
-            model.refreshAccountUsage()
+            await model.refreshAccountsNow()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
-                model.refreshAccounts()
-                model.refreshAccountUsage()
+                await model.refreshAccountsNow()
             }
         }
     }

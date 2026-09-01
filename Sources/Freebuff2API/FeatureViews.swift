@@ -58,7 +58,11 @@ struct AccountUsageView: View {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(model.accountUsage) { entry in
-                                    AccountUsageRow(entry: entry, now: context.date)
+                                    AccountUsageRow(
+                                        entry: entry,
+                                        now: context.date,
+                                        quota: model.premiumQuotas.first(where: { $0.maskedToken == entry.maskedToken })
+                                    )
                                 }
                             }
                         }
@@ -71,10 +75,10 @@ struct AccountUsageView: View {
         }
         .background(AppPalette.page)
         .task {
-            model.refreshAccountUsage()
+            await model.refreshAccountsNow()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
-                model.refreshAccountUsage()
+                await model.refreshAccountsNow()
             }
         }
     }
@@ -118,6 +122,7 @@ private struct SummaryTile: View {
 private struct AccountUsageRow: View {
     let entry: AccountUsageEntry
     let now: Date
+    let quota: FreebuffCore.PremiumQuota?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -177,6 +182,10 @@ private struct AccountUsageRow: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+
+            if let quota {
+                PremiumQuotaChip(quota: quota)
+            }
         }
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -215,6 +224,51 @@ private struct MetricChip: View {
             Text(value)
                 .font(.subheadline.monospaced().weight(.semibold))
         }
+    }
+}
+
+/// Premium 额度展示：解析成功显示剩余/已用，未解析时显示原始 JSON 供确认。
+private struct PremiumQuotaChip: View {
+    let quota: FreebuffCore.PremiumQuota
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "creditcard.fill")
+                .font(.caption2)
+                .foregroundStyle(AppPalette.violet)
+            if quota.premiumRemaining != nil || quota.premiumUsed != nil || quota.premiumLimit != nil {
+                Text(quotaText)
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+            } else if let raw = quota.rawJSON {
+                Text("额度字段待确认: \(raw)")
+                    .font(.caption2.monospaced())
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .textSelection(.enabled)
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("额度未知 (HTTP \(quota.statusCode))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer()
+            Text("HTTP \(quota.statusCode)")
+                .font(.caption2)
+                .foregroundStyle(quota.statusCode == 200 ? Color.secondary : AppPalette.warm)
+        }
+    }
+
+    private var quotaText: String {
+        let r = quota.premiumRemaining
+        let u = quota.premiumUsed
+        let l = quota.premiumLimit
+        if let r, let u, let l { return "Premium 剩余 \(r) / \(l)（已用 \(u)）" }
+        if let r, let l { return "Premium 剩余 \(r) / \(l)" }
+        if let u, let l { return "Premium 已用 \(u) / \(l)" }
+        if let r { return "Premium 剩余 \(r)" }
+        if let u { return "Premium 已用 \(u)" }
+        return "Premium 额度未知"
     }
 }
 
@@ -288,30 +342,57 @@ struct APIGuideView: View {
                             .font(.subheadline.weight(.medium))
                             .frame(width: 90, alignment: .leading)
                         Picker("模型", selection: $model.selectedModel) {
-                            ForEach(ModelCatalog.local) { item in
-                                Text(item.id).tag(item.id)
+                            ForEach(ModelCatalog.sortedByGroup()) { item in
+                                Text(item.pickerLabel).tag(item.id)
                             }
                         }
                         .labelsHidden()
-                        .frame(maxWidth: 360)
+                        .frame(maxWidth: 420)
+                        // 手动同步 freebuff CLI 的 Unlimited / Premium 模型分组。
+                        Button {
+                            model.refreshModelCatalog()
+                        } label: {
+                            if case .refreshing = model.modelCatalogState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.modelCatalogState == .refreshing)
+                        .help("同步 freebuff CLI 的 Unlimited / Premium 模型分组")
                         Spacer()
-                        Text("切换后，下方示例与一键配置同步更新")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
                     }
+                    if let selected = ModelCatalog.sortedByGroup().first(where: { $0.id == model.selectedModel }) {
+                        HStack(spacing: 8) {
+                            PermissionBadge(label: selected.groupLabel, isPremium: selected.group == "premium")
+                            Text(selected.displayName ?? selected.id)
+                                .font(.caption.weight(.medium))
+                            Text("权限档位，与 freebuff CLI 的 Unlimited / Premium 分组一致")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    Text("Unlimited：GLM 5.3 Flash · MiMo 2.5 · DeepSeek V4 Flash 07/31　Premium：GPT-5.6 Luna · Solar Pro 4")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                     Text("API Key 为设置页自定义的本地 Key，切勿填写 Freebuff authToken。")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
 
-                GuideSection(number: "03", title: "一键配置 Claude Code / Codex", subtitle: "自动写入 ~/.claude 与 ~/.codex 配置文件，无需手动粘贴。") {
+                GuideSection(number: "03", title: "一键配置 Claude Code / Codex / Pi", subtitle: "每个工具可分别选择主模型与后台快速模型（Pi 仅主模型），自动写入 ~/.claude、~/.codex 与 ~/.pi 配置文件。") {
                     VStack(alignment: .leading, spacing: 16) {
                         ToolConfigCard(
                             icon: "terminal.fill",
                             tint: AppPalette.warm,
                             toolName: "Claude Code",
                             configPath: "~/.claude/settings.json",
-                            summary: "写入 ANTHROPIC_BASE_URL / AUTH_TOKEN / MODEL（含小型快速模型），重启终端后直接运行 claude。",
+                            summary: "主模型写入 ANTHROPIC_MODEL，后台快速模型写入 ANTHROPIC_SMALL_FAST_MODEL（文件摘要、子代理等轻量任务）；重启终端后直接运行 claude。",
+                            mainModel: $model.claudeModel,
+                            smallFastModel: $model.claudeSmallFastModel,
                             snippet: model.claudeSettingsSnippet,
                             writeTitle: "一键写入",
                             writeAction: { model.configureClaudeCode() }
@@ -322,10 +403,25 @@ struct APIGuideView: View {
                             tint: AppPalette.violet,
                             toolName: "Codex",
                             configPath: "~/.codex/config.toml",
-                            summary: "写入自定义 provider（Responses API），API Key 直接嵌入 provider 配置，无需设置环境变量；重启终端后直接运行 codex。",
+                            summary: "写入自定义 provider（Responses API），主模型写入 model，后台快速模型写入 model_small_fast；API Key 直接嵌入 provider 配置，重启终端后直接运行 codex。",
+                            mainModel: $model.codexModel,
+                            smallFastModel: $model.codexSmallFastModel,
                             snippet: "\(model.codexConfigSnippet)\n\n# \(model.codexAuthPath)\n\(model.codexAuthSnippet)",
                             writeTitle: "一键写入",
                             writeAction: { model.configureCodex() }
+                        )
+                        Divider().opacity(0.45)
+                        ToolConfigCard(
+                            icon: "target",
+                            tint: AppPalette.blue,
+                            toolName: "Pi",
+                            configPath: "~/.pi/agent/models.json · settings.json",
+                            summary: "注册 Freebuff provider（OpenAI Chat Completions，API Key 直接写入 models.json），并把默认 provider 与主模型写入 settings.json；重启终端后直接运行 pi。",
+                            mainModel: $model.piModel,
+                            smallFastModel: nil,
+                            snippet: "\(model.piModelsSnippet)\n\n# \(model.piSettingsPath)\n\(model.piSettingsSnippet)",
+                            writeTitle: "一键写入",
+                            writeAction: { model.configurePi() }
                         )
                     }
                 }
@@ -438,24 +534,41 @@ private struct CodeBlock: View {
             if let fixedHeight {
                 ScrollView {
                     Text(code)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(13)
+                        .padding(14)
                 }
                 .frame(height: fixedHeight)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(codeBlockBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal, showsIndicators: true) {
                     Text(code)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
-                        .padding(13)
+                        .padding(14)
                 }
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(codeBlockBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+        }
+    }
+
+    /// A code-block backdrop that adapts to the current appearance: a soft
+    /// surface in light mode, a dark surface for readability in dark mode.
+    private var codeBlockBackground: some View {
+        ZStack {
+            Color(nsColor: .textBackgroundColor)
+            Color(nsColor: .separatorColor).opacity(0.12)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
         }
     }
 }
@@ -491,6 +604,10 @@ private struct ToolConfigCard: View {
     let toolName: String
     let configPath: String
     let summary: String
+    @Binding var mainModel: String
+    /// 后台快速模型选择器；`nil` 时卡片只显示主模型（如 Pi 这类没有
+    /// 独立快速模型概念的客户端）。
+    let smallFastModel: Binding<String>?
     let snippet: String
     let writeTitle: String
     let writeAction: () -> String
@@ -518,10 +635,25 @@ private struct ToolConfigCard: View {
                 .buttonStyle(.borderedProminent)
                 .tint(tint)
             }
+            HStack(alignment: .bottom, spacing: 20) {
+                ModelPickerField(
+                    label: "主模型（交互 / 主任务）",
+                    selection: $mainModel,
+                    tint: tint
+                )
+                if let smallFastModel {
+                    ModelPickerField(
+                        label: "后台快速模型（轻量任务）",
+                        selection: smallFastModel,
+                        tint: tint
+                    )
+                }
+                Spacer(minLength: 0)
+            }
             Text(summary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            CodeBlock(title: "生成内容（自动合并原有配置）", code: snippet, fixedHeight: 170)
+            CodeBlock(title: "生成内容（自动合并原有配置）", code: snippet, fixedHeight: 240)
             if let result {
                 Label(result, systemImage: "checkmark.circle.fill")
                     .font(.caption)
@@ -530,6 +662,30 @@ private struct ToolConfigCard: View {
             }
         }
         .softCard(padding: 13)
+    }
+}
+
+/// A compact label + model picker pair used by the one-click tool config cards.
+private struct ModelPickerField: View {
+    let label: String
+    @Binding var selection: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Picker(label, selection: $selection) {
+                ForEach(ModelCatalog.sortedByGroup()) { item in
+                    Text(item.pickerLabel).tag(item.id)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: 300)
+            .tint(tint)
+        }
     }
 }
 
@@ -546,6 +702,16 @@ struct ModelsView: View {
         formatter.dateFormat = "HH:mm"
         return formatter
     }()
+
+    /// 按权限档位（unlimited / premium）分组，unlimited 在前，组内保持
+    /// `sortedByGroup()` 的稳定顺序；空组不展示。
+    private static func groupedByPermission() -> [(group: String, models: [ModelDescriptor])] {
+        let sorted = ModelCatalog.sortedByGroup()
+        return [
+            ("unlimited", sorted.filter { $0.group == "unlimited" }),
+            ("premium", sorted.filter { $0.group == "premium" }),
+        ].filter { !$0.models.isEmpty }
+    }
 
     var body: some View {
         ScrollView {
@@ -564,14 +730,14 @@ struct ModelsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(model.modelCatalogState == .refreshing)
-                    .help("从 Freebuff 上游仓库重新获取模型列表")
+                    .help("从 Freebuff 官方源同步 freebuff CLI 的 Unlimited / Premium 模型分组")
                 }
 
                 HStack(spacing: 12) {
                     OverviewMetric(icon: "square.stack.3d.up.fill", value: "\(ModelCatalog.local.count)", title: "可用模型", tint: AppPalette.blue)
                     OverviewMetric(
                         icon: "bolt.fill",
-                        value: Self.isRefreshed ? "已刷新" : "内置",
+                        value: Self.isRefreshed ? "已刷新" : "内置基线",
                         title: "目录来源",
                         tint: Self.isRefreshed ? AppPalette.mint : .secondary
                     )
@@ -587,9 +753,25 @@ struct ModelsView: View {
                         .background(AppPalette.warm.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
-                    ForEach(ModelCatalog.local) { item in
-                        ModelCard(model: item)
+                // 模型卡片按 freebuff CLI 的权限分组（Unlimited / Premium）分块展示。
+                ForEach(Self.groupedByPermission(), id: \.group) { section in
+                    HStack(spacing: 8) {
+                        PermissionBadge(
+                            label: section.models.first?.groupLabel ?? section.group,
+                            isPremium: section.group == "premium"
+                        )
+                        Text(section.group == "unlimited" ? "无限额度 · 不占用每日 Premium 池" : "占用每日 Premium 池额度")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(section.models.count) 个模型")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
+                        ForEach(section.models) { item in
+                            ModelCard(model: item)
+                        }
                     }
                 }
             }
@@ -598,10 +780,19 @@ struct ModelsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(AppPalette.page)
+        .task {
+            // 目录尚未拉取或已过期时先补一次后台拉取；随后按轮询间隔（成功 6 小时、
+            // 失败逐级退避）自动保持目录与实际模型名称最新。失败回退内置基线。
+            if model.modelCatalogIsStale { await model.pollModelCatalog() }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: model.catalogRefreshInterval)
+                if model.modelCatalogIsStale { await model.pollModelCatalog() }
+            }
+        }
     }
 
     private static var isRefreshed: Bool {
-        ModelCatalog.local != ModelCatalog.builtin
+        ModelCatalog.local.contains { $0.displayName != nil }
     }
 }
 
@@ -609,32 +800,26 @@ private struct ModelCard: View {
     let model: ModelDescriptor
 
     private var tint: Color {
-        switch model.category {
-        case "premium": AppPalette.violet
-        case "glm": AppPalette.warm
-        default: AppPalette.blue
-        }
+        model.group == "premium" ? AppPalette.violet : AppPalette.mint
     }
 
     var body: some View {
         HStack(spacing: 13) {
             IconBadge(systemName: "cpu", tint: tint, size: 40)
             VStack(alignment: .leading, spacing: 5) {
-                Text(model.id)
+                // 实际模型名称（官方 displayName，如 “DeepSeek V4 Flash 07/31”）
+                // 优先展示；无动态名称时回退为模型 ID。
+                Text(model.displayName ?? model.id)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text(model.agent)
+                Text(model.displayName != nil ? model.id : model.agent)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
-            Text(model.category.uppercased())
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(tint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(tint.opacity(0.12), in: Capsule())
+            // 权限档位徽标（对齐 freebuff CLI 的 Unlimited / Premium 分组）。
+            PermissionBadge(label: model.groupLabel, isPremium: model.group == "premium")
         }
         .softCard(padding: 13)
     }
@@ -838,7 +1023,7 @@ struct SettingsView: View {
                             .buttonStyle(.bordered)
                             .help("生成新的随机 Key；之后客户端需使用新 Key")
                         }
-                        Text("Cherry Studio / pi agent / curl 等客户端使用这个 Key 访问本地 API；请勿填写 Freebuff authToken。")
+                        Text("Cherry Studio / Pi / curl 等客户端使用这个 Key 访问本地 API；请勿填写 Freebuff authToken。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if model.apiKeyWasAutoRotated {
@@ -953,7 +1138,7 @@ private struct ActiveSessionsView: View {
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(remaining > 0 ? Color.secondary : AppPalette.warm)
                                 Button {
-                                    Task { await model.releaseSession(maskedToken: session.maskedToken, model: session.model) }
+                                    Task { await model.releaseSession(maskedToken: session.maskedToken) }
                                 } label: {
                                     Label("释放", systemImage: "xmark.circle")
                                 }

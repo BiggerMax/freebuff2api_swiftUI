@@ -4,11 +4,26 @@ public struct AccountPoolStatus: Sendable, Equatable {
     public let total: Int
     public let available: Int
     public let coolingDown: Int
+    /// 被上游确认永久不可用（封禁/地区限制/token 失效）而移出轮换的账号数。
+    public let disabled: Int
 
-    public init(total: Int, available: Int, coolingDown: Int) {
+    public init(total: Int, available: Int, coolingDown: Int, disabled: Int = 0) {
         self.total = total
         self.available = available
         self.coolingDown = coolingDown
+        self.disabled = disabled
+    }
+}
+
+/// 账号健康观察：从真实业务请求响应判定的一次账号状态，带检查时间戳。
+/// 与原版 freebuff2api 的 `acctHealth`（TTL 10 分钟）语义一致。
+public struct AccountHealthState: Sendable, Equatable {
+    public let state: String
+    public let checkedAt: Date
+
+    public init(state: String, checkedAt: Date) {
+        self.state = state
+        self.checkedAt = checkedAt
     }
 }
 
@@ -41,6 +56,15 @@ public struct AccountPool: Sendable {
     private var cooldowns: [String: Date] = [:]
     private var lastUsed: [String: Date] = [:]
     private var consecutiveFailures: [String: Int] = [:]
+    private var health: [String: AccountHealthState] = [:]
+    /// 上游确认的永久性不可用账号（banned / country_blocked / token_invalid）。
+    /// 这些账号冷却后重试只会再次失败，因此直接移出轮换，而不是反复进入冷却。
+    private var disabled: Set<String> = []
+    /// 健康观察有效期：超过此时长后视同未观测（回退为可用），避免误杀。
+    public static let observationTTL: TimeInterval = 10 * 60
+
+    /// 推导为永久禁用状态的账号健康状态集合。
+    static let permanentlyUnusableStates: Set<String> = ["banned", "country_blocked", "token_invalid"]
 
     public init(tokens: [String] = []) {
         configure(tokens: tokens)
@@ -59,33 +83,105 @@ public struct AccountPool: Sendable {
         cooldowns = cooldowns.filter { tokens.contains($0.key) }
         lastUsed = lastUsed.filter { tokens.contains($0.key) }
         consecutiveFailures = consecutiveFailures.filter { tokens.contains($0.key) }
+        health = health.filter { tokens.contains($0.key) }
+        disabled = disabled.filter { tokens.contains($0) }
     }
 
-    /// Accounts ranked by preference: session-owner first, then least-recently-used.
-    /// If every account is cooling down, returns an empty list.
+    /// 账号选择：**优先把一个账号的额度用完再切换下一个**。
+    ///
+    /// 1. 按最近使用时间倒序：连续请求优先复用最近服务过的账号（sticky），
+    ///    直到它失败进入冷却/被移出轮换，才换到下一个最近使用过的账号——不再
+    ///    round-robin 把请求摊到全部账号（避免同一时刻同时占用多个账号的额度
+    ///    与 session）；从未用过的账号按配置顺序排在后面；
+    /// 2. 冷却中的账号被跳过（与 workers 的 `cooldowns` Map 语义一致）；
+    /// 3. 会话亲和：持有可用 session 的账号（preferredToken）直接排最前复用，
+    ///    避免“一账号一模型一 session”约束下的会话重建开销；
+    /// 4. 永久不可用账号（disabled）移出轮换；临时限流由冷却机制处理，
+    ///    冷却到期自动回池；
+    /// 5. 返回完整候选序列供请求内多账号重试（单号失败立即冷却并换下一号，
+    ///    最多试完整个账号池）。
+    ///
+    /// 全部账号都在冷却时返回空数组——由调用方决定是否驱逐最早到期者
+    /// （`soonestExpiring`）让请求继续。
     public mutating func orderedCandidates(preferredToken: String? = nil, now: Date = Date()) -> [String] {
         cooldowns = cooldowns.filter { $0.value > now }
-        let available = tokens.filter { cooldowns[$0] == nil }
-        guard !available.isEmpty else { return [] }
+        let pool = tokens.filter { !disabled.contains($0) }
+        guard !pool.isEmpty else { return [] }
 
-        var result: [String] = []
-        if let preferredToken, available.contains(preferredToken) {
-            result.append(preferredToken)
-        }
-        let leastRecentlyUsed = available.sorted {
-            (lastUsed[$0] ?? .distantPast) < (lastUsed[$1] ?? .distantPast)
-        }
-        for token in leastRecentlyUsed where !result.contains(token) {
-            result.append(token)
-        }
-        if let primary = result.first {
-            lastUsed[primary] = now
+        // 最近使用优先：锁定一个账号用到失败/冷却再切换；同分（都没用过）
+        // 按配置顺序，保证结果可预测且稳定（排序是严格弱序，无并列）。
+        var result = pool
+            .filter { cooldowns[$0] == nil }
+            .sorted { lhs, rhs in
+                let l = lastUsed[lhs] ?? .distantPast
+                let r = lastUsed[rhs] ?? .distantPast
+                if l != r { return l > r }
+                return (tokens.firstIndex(of: lhs) ?? 0) < (tokens.firstIndex(of: rhs) ?? 0)
+            }
+
+        // 会话亲和：preferred 未冷却则提到最前，复用已有 session。
+        if let preferredToken,
+           tokens.contains(preferredToken),
+           !disabled.contains(preferredToken),
+           cooldowns[preferredToken] == nil,
+           let index = result.firstIndex(of: preferredToken) {
+            result.remove(at: index)
+            result.insert(preferredToken, at: 0)
         }
         return result
     }
 
+    /// 记录一次真实业务请求观察到的账号健康状态。网络错误 / 未知状态不记录
+    /// （`deriveAccountState` 返回 nil 时保持不变），避免误杀。
+    public mutating func recordObservation(token: String, status: Int, upstreamState: String? = nil, now: Date = Date()) {
+        guard tokens.contains(token) else { return }
+        guard let state = Self.deriveAccountState(status: status, upstreamState: upstreamState) else { return }
+        health[token] = AccountHealthState(state: state, checkedAt: now)
+        // 上游确认的永久性不可用（封禁/地区限制/token 失效）：直接移出轮换，
+        // 并清掉冷却——冷却重试只会再次失败，还会把“所有账号都在冷却”的
+        // 误报带给客户端。
+        if Self.permanentlyUnusableStates.contains(state) {
+            disabled.insert(token)
+            cooldowns.removeValue(forKey: token)
+        }
+    }
+
+    /// 账号是否已被上游确认永久不可用（banned / country_blocked / token_invalid）。
+    public func isDisabled(token: String) -> Bool {
+        disabled.contains(token)
+    }
+
+    /// 推断账号是否“确认不可用”。未观测 / 观测过期视同可用（回退，避免误杀）；
+    /// 仅“永久不可用”类状态（banned / country_blocked / token_invalid，已由
+    /// recordObservation 移入 disabled）才算不可用。
+    /// `rate_limited` / `spend_limited` 等临时限流 **不** 通过健康观察排除账号——
+    /// 它们已由独立的冷却机制处理，冷却到期后账号自然回退为可轮换候选项，
+    /// 避免一个暂受限的账号在观察 TTL 内把其它账号挤出候选池、导致全池只剩
+    /// 一个账号而没法轮询。
+    public func isUsable(token: String, now: Date = Date()) -> Bool {
+        !disabled.contains(token)
+    }
+
+    /// 从一次上游响应推导账号状态；无法判定时返回 nil（不记录）。
+    /// 规则与原版 freebuff2api 的 `recordAccountObservation` 一致。
+    public static func deriveAccountState(status: Int, upstreamState: String? = nil) -> String? {
+        if let state = upstreamState,
+           ["banned", "country_blocked", "rate_limited", "model_locked", "ip_capped"].contains(state) {
+            return state
+        }
+        if status == 401 { return "token_invalid" }
+        if status == 403 {
+            if upstreamState == "banned" { return "banned" }
+            if upstreamState == "country_blocked" { return "country_blocked" }
+            return "blocked"
+        }
+        if status == 429 { return "rate_limited" }
+        if status == 404 || (200..<300).contains(status) { return "ok" }
+        return nil
+    }
+
     public mutating func markCooldown(token: String, for duration: TimeInterval, now: Date = Date()) {
-        guard tokens.contains(token), duration > 0 else { return }
+        guard tokens.contains(token), duration > 0, !disabled.contains(token) else { return }
         cooldowns[token] = now.addingTimeInterval(duration)
     }
 
@@ -100,11 +196,19 @@ public struct AccountPool: Sendable {
         consecutiveFailures[token, default: 0] += 1
     }
 
+    /// 当前账号的连续失败次数（用于 UI 展示与诊断）。
+    public func failureCount(for token: String) -> Int {
+        guard tokens.contains(token) else { return 0 }
+        return consecutiveFailures[token] ?? 0
+    }
+
     public mutating func removeToken(_ token: String) {
         tokens.removeAll { $0 == token }
         cooldowns.removeValue(forKey: token)
         lastUsed.removeValue(forKey: token)
         consecutiveFailures.removeValue(forKey: token)
+        health.removeValue(forKey: token)
+        disabled.remove(token)
     }
 
     public func retryAfter(now: Date = Date()) -> TimeInterval? {
@@ -114,9 +218,33 @@ public struct AccountPool: Sendable {
             .min()
     }
 
+    /// 只读探测：全部账号都在冷却时，返回最早到期账号及其剩余冷却秒数。
+    /// 不修改冷却状态（与 `soonestExpiring` 的破坏性驱逐区分，供调用方先判断
+    /// 是否值得驱逐，避免“探一下就把冷却清掉”导致账号被提前重新使用）。
+    public func soonestCooldown(now: Date = Date()) -> (token: String, remaining: TimeInterval)? {
+        let remainingCooldowns = cooldowns.filter { $0.value > now }
+        guard let soonest = remainingCooldowns.min(by: { $0.value < $1.value }) else { return nil }
+        return (soonest.key, soonest.value.timeIntervalSince(now))
+    }
+
+    /// 全部账号都在冷却时的兜底：驱逐冷却最早到期的账号并返回它，让请求继续
+    /// （若再次 429，冷却会重新接管）。与原版 freebuff2api 的 “oldest cooldown
+    /// eviction” 一致，而不是在冷却期间直接失败。
+    public mutating func soonestExpiring(now: Date = Date()) -> String? {
+        cooldowns = cooldowns.filter { $0.value > now }
+        guard let soonest = cooldowns.min(by: { $0.value < $1.value })?.key else { return nil }
+        cooldowns.removeValue(forKey: soonest)
+        return soonest
+    }
+
     public func status(now: Date = Date()) -> AccountPoolStatus {
         let cooling = cooldowns.values.filter { $0 > now }.count
-        return AccountPoolStatus(total: tokens.count, available: tokens.count - cooling, coolingDown: cooling)
+        return AccountPoolStatus(
+            total: tokens.count,
+            available: tokens.count - cooling - disabled.count,
+            coolingDown: cooling,
+            disabled: disabled.count
+        )
     }
 
     /// Per-account detail rows, ordered the same as the configured tokens.

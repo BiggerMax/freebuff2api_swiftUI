@@ -19,10 +19,21 @@ if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
 fi
 chmod +x "$APP_DIR/Contents/MacOS/$PRODUCT_NAME"
 
-if [ -n "${CODE_SIGN_IDENTITY:-}" ]; then
-  codesign --force --options runtime --timestamp --sign "$CODE_SIGN_IDENTITY" "$APP_DIR"
+# 签名身份优先级：显式 CODE_SIGN_IDENTITY > 本机已有的
+# “Freebuff2API Local Code Signing” 自签名证书（稳定身份，避免每次
+# 重建后钥匙串重新弹密码）。都没有则跳过签名。
+SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  if security find-identity -p codesigning 2>/dev/null | grep -q "Freebuff2API Local Code Signing"; then
+    SIGN_IDENTITY="Freebuff2API Local Code Signing"
+  fi
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_DIR"
+  echo "已签名：$SIGN_IDENTITY"
 else
-  echo "未设置 CODE_SIGN_IDENTITY，跳过签名（本地开发包仍可运行）。"
+  echo "未找到签名身份，跳过签名（本地开发包仍可运行）。"
 fi
 
 echo "已生成：$APP_DIR"

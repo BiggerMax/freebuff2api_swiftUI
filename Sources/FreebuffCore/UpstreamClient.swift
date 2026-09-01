@@ -26,14 +26,27 @@ public actor UpstreamClient {
     private let baseURL: URL
     private let session: URLSession
 
+    /// 相邻上游请求之间的最小间隔（秒），对应 freebuff2api 上游串行链的
+    /// CHAIN_GAP_MS：每个请求发起前固定 `sleep`，让免费通道的请求错开。
+    /// 单一连接（httpMaximumConnectionsPerHost = 1）再保证串行化 —— 共同
+    /// 还原了原版全局 `enqueue` 的“串行队列 + 300ms 间距”语义。
+    private static let chainGap: TimeInterval = 0.3
+
     public init(baseURL: URL = URL(string: "https://www.codebuff.com")!) {
         self.baseURL = baseURL
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // 单一连接天然把同一 host 的请求串行化（freebuff2api 全局串行链的等价物）。
         configuration.httpMaximumConnectionsPerHost = 1
         configuration.waitsForConnectivity = false
         self.session = URLSession(configuration: configuration)
+    }
+
+    /// 请求发起前的固定错峰：与原版 `enqueue` 每次任务前 `sleep(CHAIN_GAP_MS)`
+    /// 行为一致。在单连接串行化之上再拉开时隙，降低免费通道突发并发风险。
+    private func paceNext() async -> Void {
+        try? await Task.sleep(for: .seconds(Self.chainGap))
     }
 
     public func request(
@@ -43,6 +56,7 @@ public actor UpstreamClient {
         body: Data? = nil,
         headers extraHeaders: [String: String] = [:]
     ) async throws -> UpstreamResponse {
+        await paceNext()
         let url = baseURL.appending(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -64,6 +78,7 @@ public actor UpstreamClient {
         body: Data,
         headers extraHeaders: [String: String] = [:]
     ) async throws -> (URLSession.AsyncBytes, Int) {
+        await paceNext()
         let url = baseURL.appending(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

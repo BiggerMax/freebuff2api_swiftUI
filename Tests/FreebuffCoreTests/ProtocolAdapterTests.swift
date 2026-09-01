@@ -34,9 +34,12 @@ struct ProtocolAdapterTests {
         defer { Task { await service.stopLocalServer() } }
         try await Task.sleep(for: .milliseconds(100))
 
-        let request = URLRequest(url: URL(string: "http://127.0.0.1:18990/v1/messages")!)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:18990/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{\"model\":\"mimo/mimo-v2.5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await URLSession.shared.data(for: request)
-        #expect((response as? HTTPURLResponse)?.statusCode == 401)
-        #expect(String(decoding: data, as: UTF8.self).contains("authentication_error"))
+        #expect((response as? HTTPURLResponse)?.statusCode == 502)
+        #expect(String(decoding: data, as: UTF8.self).contains("api_error"))
     }
 }

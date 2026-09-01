@@ -18,8 +18,10 @@
 - 增量 SSE 解码器；
 - 有界对话、缓存和日志设计；
 - 多账号 token 池：LRU 轮换、session 偏好、429 冷却、失败计数和单账号移除；
+- 模型用量耗尽自动降级：指定模型在所有账号上都 429 配额耗尽时，自动降级到标准档 `mimo/mimo-v2.5` 再轮询一轮，保障任务持续可用（IP 级限流与账号封禁不触发降级）；
 - `/healthz` 输出账号总数、可用数和冷却数；
-- SwiftUI 账号页与设置页支持逐账号状态、实时冷却倒计时和删除。
+- SwiftUI 账号页与设置页支持逐账号状态、实时冷却倒计时和删除；
+- API 接入指南一键配置 Claude Code / Codex / Pi：每个工具可分别选择主模型与后台快速模型，自动写入 `~/.claude/settings.json`（`ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL`）、`~/.codex/config.toml`（`model` / `model_small_fast`）与 `~/.pi/agent/models.json` + `~/.pi/agent/settings.json`（`freebuff` provider，`defaultProvider` / `defaultModel`），已有配置自动合并并备份。
 
 OpenAI Chat、Responses 和 Anthropic Messages 已接入统一的 Swift session → agent run → SSE 链路，Responses/Anthropic 流式事件会在本地转换格式；Anthropic 的 `tool_use`、`tool_result`、`tools` 和 `tool_choice` 已转换到上游 OpenAI 工具格式。真实上游请求需要先在设置中保存 authToken，并建议使用本地 `/v1/models` 和测试账号验证。
 
@@ -62,6 +64,33 @@ CODE_SIGN_IDENTITY="Developer ID Application: 你的名称" sh scripts/package-a
 轮换策略：优先复用仍有效的 session；其余账号按“最久未使用”排序，避免单个账号被反复选中；遇到 401 / 403 / 429 或 session 创建失败时自动冷却当前账号并切换到下一个。
 
 所有 token 只写入 macOS Keychain，UI 与日志均不展示完整内容。
+
+## 风控与防封号（内置防护）
+
+免费档代理存在账号被限制或封禁的风险（README 顶部已声明）。以下四道内置防护专门压低“自动化消费 / 重试风暴”这类风控特征：
+
+### 1. 会话级拒绝直接终止（不重试、不轮换、不冷却）
+
+`free_mode_legacy_luna_agent`（“This conversation uses a retired Luna agent… start a new conversation.”）、`free_mode_legacy`、`retired`、`free_mode_invalid_agent_model` 属于**绑定在旧会话/模型档位本身**的失败——换哪个账号重试都必然再次 403。旧版会把它们当普通可轮换失败，全池账号几秒一轮反复打（08-30 的 403 风暴即由此产生）。
+
+现在命中此类错误会：丢弃并 DELETE 该账号的缓存 session 实例 → 直接返回明确错误给客户端（`400`，非“所有账号正在冷却”）→ **不冷却、不轮换、不降级**。客户端应开新会话 / 换模型，而不是重试旧会话。
+
+### 2. 冷却驱逐宽限窗（15 秒）
+
+当全部账号都在冷却时，旧逻辑无条件驱逐“最早到期”账号立即重试——几秒一轮、反复打同一批账号，是放大 IP/账号风控特征的最大推手。现在只有最早到期冷却**剩余 ≤ 15 秒**（`cooldownEvictionGrace`）时才驱逐重试；否则把 `retryAfter` 交还客户端（`429` + “所有账号正在冷却，请在 N 秒后重试”），让本地客户端按指数退避，而不是空转轰炸。
+
+### 3. 单账号每日请求预算（默认 1000 次/日）
+
+轮换候选按今日已发请求数过滤（数据取自 `AccountUsageTracker` 每日账本），超出预算的账号本轮跳过；全部账号超限时返回 `429` 退避。
+
+- 默认 1000 次/日（`FreebuffService(accountDailyRequestCap:)` 可调，`0` = 不限）；
+- 预算按本地自然日滚动，不影响月度/总量。
+
+### 4. 全局在途并发闸（默认 2 路）
+
+单连接 + HTTP/2 仍会把多会话的并发请求多路复用到一个上游连接里；现在整个“建/复用 session → run → SSE 流”链全局限制为最多 `maxUpstreamConcurrency`（默认 2）路同时在途，超出排队，流消费完才释放。避免 Claude Code 等并发客户端一次爆发多路请求。
+
+> 调参：`FreebuffService(server:accountDailyRequestCap:maxUpstreamConcurrency:)`。诊断日志（`~/Library/Logs/freebuff2api.log`）会记录会话级拒绝、宽限内驱逐与预算拒单，便于事后核对风控行为。
 
 ## API 暴露与客户端接入
 

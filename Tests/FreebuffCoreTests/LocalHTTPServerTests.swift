@@ -28,30 +28,38 @@ struct LocalHTTPServerTests {
         let json = ModelCatalog.modelsListJSON()
         let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let data = try #require(object["data"] as? [[String: Any]])
-        #expect(data.count == ModelCatalog.local.count)
+        #expect(data.count == ModelCatalog.sortedByGroup().count)
 
-        // Standard tier first, then premium — every model is covered.
-        let categories = data.compactMap { $0["category"] as? String }
-        #expect(categories == ["standard", "premium", "premium", "premium", "premium", "premium"])
-        #expect(data.first?["id"] as? String == "mimo/mimo-v2.5")
+        // Unlimited tier first, then premium — every model is covered.
+        let permissions = data.compactMap { $0["permission"] as? String }
+        #expect(permissions == ["unlimited", "unlimited", "unlimited", "premium", "premium"])
+        #expect(data.first?["id"] as? String == "deepseek/deepseek-v4-flash")
 
         // Capability fields on a premium model.
         let luna = try #require(data.first { ($0["id"] as? String) == "openai/gpt-5.6-luna" })
+        #expect(luna["permission"] as? String == "premium")
+        #expect(luna["permission_label"] as? String == "Premium")
         #expect(luna["category"] as? String == "premium")
         #expect(luna["category_label"] as? String == "高级")
         #expect(luna["agent"] as? String == "base2-free-luna")
         #expect(luna["streaming"] as? Bool == true)
         #expect(luna["reasoning_efforts"] as? [String] == ["low", "medium", "high", "max"])
 
-        // Standard model carries the tier and an empty reasoning list.
-        let mimo = try #require(data.first { ($0["id"] as? String) == "mimo/mimo-v2.5" })
-        #expect(mimo["category"] as? String == "standard")
-        #expect(mimo["category_label"] as? String == "标准")
-        #expect(mimo["reasoning_efforts"] as? [String] == [])
+        // Unlimited models carry the unlimited permission.
+        let flash = try #require(data.first { ($0["id"] as? String) == "deepseek/deepseek-v4-flash" })
+        #expect(flash["permission"] as? String == "unlimited")
+        #expect(flash["permission_label"] as? String == "Unlimited")
+        #expect(flash["category"] as? String == "standard")
+        #expect(flash["reasoning_efforts"] as? [String] == ["low", "high", "max"])
 
-        // glm models are grouped into the premium tier.
-        let glm = try #require(data.first { ($0["id"] as? String) == "z-ai/glm-5.2" })
-        #expect(glm["category"] as? String == "premium")
+        let glm = try #require(data.first { ($0["id"] as? String) == "z-ai/glm-5.3-flash" })
+        #expect(glm["permission"] as? String == "unlimited")
+        #expect(glm["category"] as? String == "glm")
+        #expect(glm["agent"] as? String == "base2-free-glm-5-3-flash")
+
+        let solar = try #require(data.first { ($0["id"] as? String) == "upstage/solar-pro4" })
+        #expect(solar["permission"] as? String == "premium")
+        #expect(solar["agent"] as? String == "base2-free-solar-pro4")
     }
 
     @Test

@@ -47,6 +47,24 @@ struct StatusPill: View {
     }
 }
 
+/// 模型权限档位徽标（对齐 freebuff CLI 的 Unlimited / Premium 分组）：
+/// Unlimited 为薄荷绿（无限额度），Premium 为紫色（每日 Premium 池）。
+struct PermissionBadge: View {
+    let label: String
+    var isPremium: Bool = false
+
+    private var tint: Color { isPremium ? AppPalette.violet : AppPalette.mint }
+
+    var body: some View {
+        Text(label)
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint, in: Capsule())
+    }
+}
+
 struct PageHeader: View {
     let icon: String
     let title: String

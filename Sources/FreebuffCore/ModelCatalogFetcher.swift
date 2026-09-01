@@ -6,121 +6,338 @@ public enum ModelCatalogError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .fetchFailed(let file):
-            return "无法获取模型目录（\(file)）"
-        case .emptyCatalog:
-            return "模型目录解析结果为空"
+        case .fetchFailed(let file): "无法获取模型目录（\(file)）"
+        case .emptyCatalog: "模型目录解析结果为空"
         }
     }
 }
 
-/// Re-fetches the Freebuff model catalog from the public upstream repository
-/// (the same constants the official CLI/Desktop embed) and parses it into
-/// `ModelDescriptor`s.
+/// 从官方 freebuff 镜像仓库拉取并解析模型目录（对齐 workers 的动态模型注册表：
+/// raw 主源 + jsDelivr 备用，失败静默回退内置基线）。
 ///
-/// Source of truth: `FREEBUFF_ROOT_AGENT_ID_BY_MODEL` in
-/// `common/src/constants/free-agents.ts` maps every first-party free root
-/// agent to its model id (agent values are inline; model ids are referenced
-/// through constants defined in `freebuff-model-ids.ts` / `freebuff-models.ts`).
+/// 三个源（常量分散定义）：
+///   1. free-agents.ts        → FREEBUFF_ROOT_AGENT_ID_BY_MODEL（模型→agent）
+///   2. freebuff-models.ts    → 模型 ID 常量 + 选择器对象（displayName 实际名称）+ 额度池
+///   3. freebuff-model-ids.ts → deepseek/m3 等 ID 常量补充
 public enum ModelCatalogFetcher {
-    public static let defaultBaseURL = URL(string: "https://raw.githubusercontent.com/CodebuffAI/freebuff/main")!
-
-    private static let files = [
-        "common/src/constants/freebuff-model-ids.ts",
-        "common/src/constants/freebuff-models.ts",
-        "common/src/constants/free-agents.ts",
+    static let agentSources = [
+        "https://raw.githubusercontent.com/CodebuffAI/freebuff/main/common/src/constants/free-agents.ts",
+        "https://cdn.jsdelivr.net/gh/CodebuffAI/freebuff@main/common/src/constants/free-agents.ts",
     ]
+    static let modelsSources = [
+        "https://raw.githubusercontent.com/CodebuffAI/freebuff/main/common/src/constants/freebuff-models.ts",
+        "https://cdn.jsdelivr.net/gh/CodebuffAI/freebuff@main/common/src/constants/freebuff-models.ts",
+    ]
+    static let stableIdSources = [
+        "https://raw.githubusercontent.com/CodebuffAI/freebuff/main/common/src/constants/freebuff-model-ids.ts",
+        "https://cdn.jsdelivr.net/gh/CodebuffAI/freebuff@main/common/src/constants/freebuff-model-ids.ts",
+    ]
+    /// 刷新间隔与单源超时（对齐 workers：6 小时 / 10 秒）。
+    public static let refreshInterval: TimeInterval = 6 * 60 * 60
+    static let fetchTimeout: TimeInterval = 10
 
-    public static func fetch(
-        baseURL: URL = defaultBaseURL,
-        session: URLSession = .shared,
-        timeout: TimeInterval = 20
-    ) async throws -> [ModelDescriptor] {
-        var texts: [String] = []
-        for file in files {
-            let url = baseURL.appendingPathComponent(file)
-            var request = URLRequest(url: url)
-            request.timeoutInterval = timeout
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw ModelCatalogError.fetchFailed(file)
-            }
-            texts.append(String(decoding: data, as: UTF8.self))
+    public static func fetch() async throws -> [ModelDescriptor] {
+        guard let agentsText = await fetchSource(agentSources) else {
+            throw ModelCatalogError.fetchFailed("free-agents.ts")
         }
-        guard texts.count == 3 else { throw ModelCatalogError.fetchFailed("all") }
-        return try parse(modelIDsText: texts[0], modelsText: texts[1], agentsText: texts[2])
+        guard let modelsText = await fetchSource(modelsSources) else {
+            throw ModelCatalogError.fetchFailed("freebuff-models.ts")
+        }
+        // stable-ids.ts 只有几百字节，缺失不致命。
+        let stableIdsText = await fetchSource(stableIdSources) ?? ""
+        return try parse(agentsText: agentsText, modelsText: modelsText, stableIdsText: stableIdsText)
     }
 
-    /// Parses the two constants files plus the root-agent map into descriptors.
-    /// Kept internal (pure) so tests can exercise it without network.
-    static func parse(
-        modelIDsText: String,
-        modelsText: String,
-        agentsText: String
-    ) throws -> [ModelDescriptor] {
-        var constants = captureMatches(#"export const (\w+) =\s*'([^']+)'"#, in: modelIDsText)
-            .reduce(into: [String: String]()) { $0[$1[0]] = $1[1] }
-        for pair in captureMatches(#"export const (\w+) =\s*'([^']+)'"#, in: modelsText) {
-            constants[pair[0]] = pair[1]
+    /// 依次尝试源列表；内容 <100B 视为空文件拒绝（对齐 workers 阈值）。
+    static func fetchSource(_ urls: [String]) async -> String? {
+        for url in urls {
+            guard let url = URL(string: url) else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = fetchTimeout
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let text = String(data: data, encoding: .utf8), text.count > 100
+            else { continue }
+            return text
         }
-        // MiMo's id is `mimoModels.mimoV25` (indirection) rather than an inline
-        // string; resolve the tiny config block directly.
-        if constants["FREEBUFF_MIMO_V25_MODEL_ID"] == nil,
-           let mimo = captureMatches(#"mimoV25:\s*'([^']+)'"#, in: modelsText).first?.first {
-            constants["FREEBUFF_MIMO_V25_MODEL_ID"] = mimo
-        }
-        for (name, id) in knownConstantFallback where constants[name] == nil {
-            constants[name] = id
-        }
+        return nil
+    }
 
-        guard let marker = agentsText.range(of: "export const FREEBUFF_ROOT_AGENT_ID_BY_MODEL"),
-              let open = agentsText[marker.upperBound...].range(of: "= {"),
-              let close = agentsText[open.upperBound...].range(of: "\n}"),
-              open.upperBound < close.lowerBound
-        else { throw ModelCatalogError.emptyCatalog }
-        let block = String(agentsText[open.upperBound..<close.lowerBound])
-        let pairs = captureMatches(#"\[(\w+)\]:\s*'([^']+)'"#, in: block)
-        guard !pairs.isEmpty else { throw ModelCatalogError.emptyCatalog }
+    // MARK: - 解析
 
-        var descriptors: [ModelDescriptor] = []
+    /// 官方 mimoModels.mimoV25 间接引用的兜底值。
+    static let knownDefaults = ["mimoV25": "mimo/mimo-v2.5"]
+    /// 裸标识符被视为模型 ID 的形状校验（对齐 workers 正则）。
+    static let modelIDPattern = "^[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.:/\\-]+$"
+
+    /// 解析 `export const NAME = 'lit' | ident.member | ident`。
+    /// 允许等号后的跨行空白（stable-ids.ts 的值写在下一行）。
+    static func parseConstants(_ source: String) -> [String: String] {
+        var table: [String: String] = [:]
+        let pattern = #"export\s+const\s+([A-Z0-9_]+)\s*=\s*(?:'([^']*)'|([A-Za-z0-9_.]+))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return table }
+        let range = NSRange(source.startIndex..., in: source)
+        for match in regex.matches(in: source, range: range) {
+            func group(_ i: Int) -> String? {
+                guard match.range(at: i).location != NSNotFound,
+                      let r = Range(match.range(at: i), in: source) else { return nil }
+                return String(source[r])
+            }
+            guard let name = group(1) else { continue }
+            if let literal = group(2), !literal.isEmpty {
+                table[name] = literal
+                continue
+            }
+            guard let expr = group(3), !expr.isEmpty else { continue }
+            if expr.contains(".") {
+                let member = expr.split(separator: ".").last.map(String.init) ?? expr
+                if let known = knownDefaults[member] { table[name] = known }
+            } else if expr.range(of: modelIDPattern, options: .regularExpression) != nil {
+                table[name] = expr
+            }
+        }
+        return table
+    }
+
+    /// 解析 agents.ts 中 `FREEBUFF_ROOT_AGENT_ID_BY_MODEL` 块：
+    /// `[CONST]: 'base2-free-xxx'` → [modelID: agent]。
+    static func parseRootAgents(_ source: String, constants: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        guard let blockRange = source.range(of: "FREEBUFF_ROOT_AGENT_ID_BY_MODEL") else { return result }
+        guard let open = source[blockRange.upperBound...].range(of: "{"),
+              let close = source[open.upperBound...].range(of: "}")
+        else { return result }
+        let block = String(source[open.upperBound..<close.lowerBound])
+        let linePattern = #"\[\s*([A-Z0-9_]+)\s*\]\s*:\s*'([^']+)'"#
+        guard let regex = try? NSRegularExpression(pattern: linePattern) else { return result }
+        let range = NSRange(block.startIndex..., in: block)
+        for match in regex.matches(in: block, range: range) {
+            guard match.numberOfRanges >= 3,
+                  let constRange = Range(match.range(at: 1), in: block),
+                  let agentRange = Range(match.range(at: 2), in: block)
+            else { continue }
+            let constName = String(block[constRange])
+            if let modelID = constants[constName] {
+                result[modelID] = String(block[agentRange])
+            }
+        }
+        return result
+    }
+
+    /// 展开池数组条目（支持 `...SPREAD` 递归、字符串字面量；常量名引用经 constants 解析）。
+    static func expandPoolItems(_ itemsText: String, constants: [String: String], constArrays: [String: [String]]) -> [String] {
+        var items: [String] = []
+        let pattern = #"\.\.\.([A-Za-z0-9_]+)|'([^']*)'|\b([A-Z0-9_]+)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return items }
+        let range = NSRange(itemsText.startIndex..., in: itemsText)
+        for match in regex.matches(in: itemsText, range: range) {
+            if match.range(at: 1).location != NSNotFound,
+               let spreadRange = Range(match.range(at: 1), in: itemsText) {
+                let name = String(itemsText[spreadRange])
+                items.append(contentsOf: constArrays[name] ?? [])
+            } else if match.range(at: 2).location != NSNotFound,
+                      let literalRange = Range(match.range(at: 2), in: itemsText) {
+                items.append(String(itemsText[literalRange]))
+            } else if match.range(at: 3).location != NSNotFound,
+                      let exprRange = Range(match.range(at: 3), in: itemsText),
+                      let modelID = constants[String(itemsText[exprRange])] {
+                items.append(modelID)
+            }
+        }
+        return items
+    }
+
+    /// 收集所有 `export const X = [...] as const` 数组（供 spread 展开）。
+    static func parseConstArrays(_ source: String, constants: [String: String]) -> [String: [String]] {
+        var constArrays: [String: [String]] = [:]
+        let arrayPattern = #"export\s+const\s+([A-Z0-9_]+)\s*=\s*\[([^\]]*)\]\s*as\s*const"#
+        guard let arrayRegex = try? NSRegularExpression(pattern: arrayPattern) else { return constArrays }
+        let range = NSRange(source.startIndex..., in: source)
+        for match in arrayRegex.matches(in: source, range: range) {
+            guard match.numberOfRanges >= 3,
+                  let nameRange = Range(match.range(at: 1), in: source),
+                  let itemsRange = Range(match.range(at: 2), in: source)
+            else { continue }
+            let name = String(source[nameRange])
+            constArrays[name] = expandPoolItems(String(source[itemsRange]), constants: constants, constArrays: constArrays)
+        }
+        return constArrays
+    }
+
+    /// 解析 models.ts 额度池：PREMIUM（含 WEB 变体 spread 展开）与 GLM。
+    static func parsePools(_ source: String, constants: [String: String]) -> (premium: Set<String>, glm: Set<String>) {
+        var premium: Set<String> = []
+        var glm: Set<String> = []
+        // 收集所有 `export const X = [...] as const` 数组，供 spread 展开。
+        let constArrays = parseConstArrays(source, constants: constants)
+        let poolPattern = #"export\s+const\s+(FREEBUFF_WEB_PREMIUM_MODEL_IDS|FREEBUFF_GLM_V52_MODEL_IDS|FREEBUFF_PREMIUM_MODEL_IDS)\s*=\s*\[([^\]]*)\]"#
+        guard let poolRegex = try? NSRegularExpression(pattern: poolPattern) else { return (premium, glm) }
+        let range = NSRange(source.startIndex..., in: source)
+        for match in poolRegex.matches(in: source, range: range) {
+            guard match.numberOfRanges >= 3,
+                  let nameRange = Range(match.range(at: 1), in: source),
+                  let itemsRange = Range(match.range(at: 2), in: source)
+            else { continue }
+            let poolName = String(source[nameRange])
+            for id in expandPoolItems(String(source[itemsRange]), constants: constants, constArrays: constArrays) {
+                if poolName == "FREEBUFF_GLM_V52_MODEL_IDS" { glm.insert(id) } else { premium.insert(id) }
+            }
+        }
+        return (premium, glm)
+    }
+
+    /// 解析官方暂停/下架模型名单 `FREEBUFF_PAUSED_FREE_MODEL_IDS`。
+    /// 这些模型在 free 编码模式下已不可用（例如 2026-08-27 从 free mode 撤回的
+    /// Ox Alpha），应既不进入目录、也不被请求命中。
+    static func parsePausedIDs(_ source: String, constants: [String: String]) -> Set<String> {
+        var result: Set<String> = []
+        let pattern = #"export\s+const\s+FREEBUFF_PAUSED_FREE_MODEL_IDS\s*=\s*\[([^\]]*)\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              match.numberOfRanges > 1,
+              let itemsRange = Range(match.range(at: 1), in: source)
+        else { return result }
+        let constArrays = parseConstArrays(source, constants: constants)
+        for id in expandPoolItems(String(source[itemsRange]), constants: constants, constArrays: constArrays) {
+            result.insert(id)
+        }
+        return result
+    }
+
+    struct ModelOption {
+        var constantName: String
+        var modelID: String?
+        var displayName: String?
+        var premium: Bool?
+    }
+
+    /// 解析 models.ts 中每个 `const X_MODEL = { ... } as const satisfies FreebuffModelOption`
+    /// 对象块，提取 id 常量名、displayName（实际模型名称）、premium 标志。
+    static func parseModelOptions(_ source: String, constants: [String: String]) -> [String: ModelOption] {
+        var options: [String: ModelOption] = [:]
+        let marker = "} as const satisfies FreebuffModelOption"
+        var segments: [String] = []
+        var searchStart = source.startIndex
+        while let markerRange = source.range(of: marker, range: searchStart..<source.endIndex) {
+            segments.append(String(source[searchStart..<markerRange.lowerBound]))
+            searchStart = markerRange.upperBound
+        }
+        for segment in segments {
+            // 对象体从该段最后一个顶层 `const <NAME> = {` 开始。
+            guard let declRange = segment.range(of: "\nconst ", options: [.backwards]) else { continue }
+            let objectBody = String(segment[declRange.lowerBound...])
+            func capture(_ pattern: String) -> String? {
+                guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+                let range = NSRange(objectBody.startIndex..., in: objectBody)
+                guard let match = regex.firstMatch(in: objectBody, range: range),
+                      match.numberOfRanges > 1,
+                      match.range(at: 1).location != NSNotFound,
+                      let r = Range(match.range(at: 1), in: objectBody)
+                else { return nil }
+                return String(objectBody[r])
+            }
+            guard let idConstant = capture(#"id:\s*([A-Z0-9_]+)"#) else { continue }
+            let constantName = capture(#"(?:^|\n)const\s+([A-Za-z0-9_]+)\s*=\s*\{"#) ?? idConstant
+            let displayName = capture(#"displayName:\s*'([^']*)'"#)
+            let premiumRaw = capture(#"premium:\s*(true|false)"#)
+            options[idConstant] = ModelOption(
+                constantName: constantName,
+                modelID: constants[idConstant],
+                displayName: displayName,
+                premium: premiumRaw.map { $0 == "true" }
+            )
+        }
+        return options
+    }
+
+    /// 解析官方选择器数组 `FREEBUFF_MODELS = [A_MODEL, B_MODEL, ...]`，
+    /// 返回按 UI 顺序排列的对象常量名（忽略注释与条件展开）。
+    static func parsePickerOrder(_ source: String) -> [String] {
+        guard let arrayRange = source.range(of: "export const FREEBUFF_MODELS = [") else { return [] }
+        guard let close = source[arrayRange.upperBound...].range(of: "]") else { return [] }
+        let body = String(source[arrayRange.upperBound..<close.lowerBound])
+        let pattern = #"^\s*([A-Z0-9_]+),\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return [] }
+        var order: [String] = []
+        let range = NSRange(body.startIndex..., in: body)
+        for match in regex.matches(in: body, range: range) {
+            guard match.numberOfRanges > 1,
+                  match.range(at: 1).location != NSNotFound,
+                  let r = Range(match.range(at: 1), in: body)
+            else { continue }
+            order.append(String(body[r]))
+        }
+        return order
+    }
+
+    /// 组装最终目录（对齐 workers buildDynamicModelTable + merge 语义）：
+    /// - 以 root agent 映射为全集；
+    /// - 选择器内的模型按官方 UI 顺序排前并携带 displayName（实际模型名称）；
+    /// - **只保留编码代理（CLI/Desktop）实际可选择的模型**：官方编码选择器
+    ///   （FREEBUFF_MODELS）中的模型，或已内置验证的模型。web-only（Muse
+    ///   Spark）、god-only（Kimi K3 Eco / Luna ES）、limited-offer（Fable 5）、
+    ///   provisioned（-max 变体）等“非编码面模型”一律不进目录，避免编码代理
+    ///   请求到不可用/非编码模型；
+    /// - 暂停/下架模型（FREEBUFF_PAUSED_FREE_MODEL_IDS，如 Ox Alpha）不进目录；
+    /// - 分类（对齐上游 premium 标志与 FREEBUFF_PREMIUM_MODEL_IDS 池）：
+    ///   premium 池或对象 premium 标志 → premium（如 Luna / Solar Pro 4 /
+    ///   需要邀请解锁的 GLM 5.2）；否则 glm 特判 → glm；其余 → standard
+    ///   （unlimited 行：GLM 5.3 Flash / MiMo / DeepSeek V4 Flash）。
+    static func parse(agentsText: String, modelsText: String, stableIdsText: String) throws -> [ModelDescriptor] {
+        var constants = parseConstants(stableIdsText)
+        for (name, value) in parseConstants(modelsText) { constants[name] = value }
+        let rootAgents = parseRootAgents(agentsText, constants: constants)
+        guard !rootAgents.isEmpty else { throw ModelCatalogError.emptyCatalog }
+        let pools = parsePools(modelsText, constants: constants)
+        let options = parseModelOptions(modelsText, constants: constants)
+        let pickerOrder = parsePickerOrder(modelsText)
+
+        // 选择器顺序：对象常量名 → 模型 ID。
+        var pickerIDs: [String] = []
         var seen = Set<String>()
-        for pair in pairs {
-            guard let modelID = constants[pair[0]] else { continue }
-            guard seen.insert(modelID).inserted else { continue }
-            let category = modelID == "mimo/mimo-v2.5" ? "standard" : "premium"
-            descriptors.append(ModelDescriptor(id: modelID, agent: pair[1], category: category))
+        for constantName in pickerOrder {
+            guard let option = options.values.first(where: { $0.constantName == constantName }),
+                  let modelID = option.modelID ?? constants[constantName],
+                  seen.insert(modelID).inserted
+            else { continue }
+            pickerIDs.append(modelID)
+        }
+        // root 映射中不在选择器里的模型追加在后；只有通过下方过滤（picker ∪
+        // 内置验证）的模型才会真正进入目录。
+        var orderedIDs = pickerIDs
+        for modelID in rootAgents.keys where seen.insert(modelID).inserted {
+            orderedIDs.append(modelID)
+        }
+
+        let pausedIDs = parsePausedIDs(modelsText, constants: constants)
+        let builtinIDs = Set(ModelCatalog.builtin.map(\.id))
+        var descriptors: [ModelDescriptor] = []
+        for modelID in orderedIDs {
+            guard let agent = rootAgents[modelID] else { continue }
+            if ModelCatalog.isPaused(modelID) || pausedIDs.contains(modelID) { continue } // 暂停/下架模型不进目录
+            // 非编码面模型过滤：不在编码选择器、也不在内置验证列表中的模型
+            // （web-only / god-only / limited-offer / provisioned / 子代理专用）不进目录。
+            if !pickerIDs.contains(modelID) && !builtinIDs.contains(modelID) { continue }
+            let option = options.values.first { $0.modelID == modelID }
+            // premium 判定优先于 glm 特判：官方 GLM 5.3 Flash 的 premium 标志为
+            // false（2026-08-28 起转 unlimited），只有 premium 池/标志为真的 glm
+            // 行（如需邀请解锁的 GLM 5.2）才归入 premium。
+            let category: String
+            if pools.premium.contains(modelID) || option?.premium == true {
+                category = "premium"
+            } else if modelID.hasPrefix("z-ai/glm") || pools.glm.contains(modelID) {
+                category = "glm"
+            } else {
+                category = "standard"
+            }
+            descriptors.append(ModelDescriptor(
+                id: modelID,
+                agent: agent,
+                category: category,
+                displayName: option?.displayName
+            ))
         }
         guard !descriptors.isEmpty else { throw ModelCatalogError.emptyCatalog }
         return descriptors
-    }
-
-    /// Resolves constants that are indirect references in the upstream source
-    /// and therefore never match the inline-string regex.
-    private static let knownConstantFallback: [String: String] = [
-        "FREEBUFF_MIMO_V25_MODEL_ID": "mimo/mimo-v2.5",
-        "FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID": "deepseek/deepseek-v4-flash",
-        "FREEBUFF_DEEPSEEK_V4_PRO_MODEL_ID": "deepseek/deepseek-v4-pro",
-        "FREEBUFF_MINIMAX_M3_MODEL_ID": "minimax/minimax-m3",
-        "FREEBUFF_GPT_5_6_LUNA_MODEL_ID": "openai/gpt-5.6-luna",
-        "FREEBUFF_GLM_V52_MODEL_ID": "z-ai/glm-5.2",
-        "FREEBUFF_KIMI_K3_ECO_MODEL_ID": "crof/kimi-k3-eco",
-        "FREEBUFF_FABLE_5_MODEL_ID": "anthropic/claude-fable-5",
-        "FREEBUFF_MUSE_SPARK_12_CONTRIBUTOR_MODEL_ID": "meta/muse-spark-1.2-contributor",
-        "FREEBUFF_DEEPSEEK_V4_PRO_MAX_MODEL_ID": "deepseek/deepseek-v4-pro-max",
-        "FREEBUFF_DEEPSEEK_V4_FLASH_MAX_MODEL_ID": "deepseek/deepseek-v4-flash-max",
-        "FREEBUFF_GPT_5_6_LUNA_MAX_MODEL_ID": "openai/gpt-5.6-luna-max",
-    ]
-
-    private static func captureMatches(_ pattern: String, in text: String) -> [[String]] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).compactMap { match in
-            guard match.numberOfRanges > 1 else { return nil }
-            return (1..<match.numberOfRanges).map { index in
-                let r = match.range(at: index)
-                guard r.location != NSNotFound, let swiftRange = Range(r, in: text) else { return "" }
-                return String(text[swiftRange])
-            }
-        }
     }
 }

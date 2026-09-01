@@ -42,8 +42,10 @@ public struct ClientConfigWriter: Sendable {
 
     /// The merged `~/.claude/settings.json` content: the `env` block is updated
     /// with the local bridge settings while every other key (permissions, hooks,
-    /// existing env vars) is preserved.
-    public func claudeSettingsContent(apiKey: String, model: String) -> String {
+    /// existing env vars) is preserved. `smallFastModel` is the lightweight model
+    /// Claude Code uses for background tasks (file summaries, subagents, …);
+    /// when omitted it falls back to the main `model`.
+    public func claudeSettingsContent(apiKey: String, model: String, smallFastModel: String? = nil) -> String {
         var root: [String: Any] = [:]
         if let data = try? Data(contentsOf: claudeSettingsURL),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -53,19 +55,19 @@ public struct ClientConfigWriter: Sendable {
         env["ANTHROPIC_BASE_URL"] = anthropicBaseURL
         env["ANTHROPIC_AUTH_TOKEN"] = apiKey
         env["ANTHROPIC_MODEL"] = model
-        env["ANTHROPIC_SMALL_FAST_MODEL"] = model
+        env["ANTHROPIC_SMALL_FAST_MODEL"] = smallFastModel ?? model
         root["env"] = env
         return Self.prettyJSON(root)
     }
 
     /// Writes `~/.claude/settings.json` (merged), returning a short summary.
     @discardableResult
-    public func writeClaudeSettings(apiKey: String, model: String) throws -> String {
+    public func writeClaudeSettings(apiKey: String, model: String, smallFastModel: String? = nil) throws -> String {
         let url = claudeSettingsURL
         let existed = FileManager.default.fileExists(atPath: url.path)
         try Self.backupIfNeeded(url)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try claudeSettingsContent(apiKey: apiKey, model: model).write(to: url, atomically: true, encoding: .utf8)
+        try claudeSettingsContent(apiKey: apiKey, model: model, smallFastModel: smallFastModel).write(to: url, atomically: true, encoding: .utf8)
         return existed
             ? "已更新 \(claudeSettingsPath)（原有配置已合并，原文件备份于同目录 *.freebuff-backup）"
             : "已创建 \(claudeSettingsPath)，重启终端后运行 claude 即可"
@@ -79,23 +81,26 @@ public struct ClientConfigWriter: Sendable {
     // MARK: - Codex
 
     /// The merged `~/.codex/config.toml` content. Every previous Freebuff
-    /// fragment — top-level `model` / `model_provider` / `model_reasoning_effort`
-    /// assignments, capability comments, and the `[model_providers.freebuff]`
-    /// table — is replaced with the current values no matter where it landed in
-    /// the file (TOML tables stay open until the next header, so a fragment
-    /// appended after the last table ends up *inside* it; those copies must be
-    /// removed too or Codex fails with a duplicate-key error). The user's own
-    /// unrelated content is preserved.
+    /// fragment — top-level `model` / `model_small_fast` / `model_provider` /
+    /// `model_reasoning_effort` assignments, capability comments, and the
+    /// `[model_providers.freebuff]` table — is replaced with the current values
+    /// no matter where it landed in the file (TOML tables stay open until the
+    /// next header, so a fragment appended after the last table ends up *inside*
+    /// it; those copies must be removed too or Codex fails with a duplicate-key
+    /// error). The user's own unrelated content is preserved.
+    ///
+    /// `smallFastModel` (optional) is the lightweight model Codex uses for
+    /// background tasks; it is emitted as `model_small_fast` only when set.
     ///
     /// The local API key is embedded directly in the provider as
     /// `experimental_bearer_token` (same mechanism the stock Codex config uses)
     /// rather than an `env_key`: Codex only reads `env_key` from the process
     /// environment and does not fall back to `~/.codex/auth.json`, so relying on
     /// it would fail with "Missing environment variable".
-    public func codexConfigContent(apiKey: String, model: String) -> String {
+    public func codexConfigContent(apiKey: String, model: String, smallFastModel: String? = nil) -> String {
         let descriptor = ModelCatalog.local.first { $0.id == model }
         var existing = (try? String(contentsOf: codexConfigURL, encoding: .utf8)) ?? ""
-        existing = Self.stripTopLevelAssignments(existing, keys: ["model", "model_provider", "model_reasoning_effort"])
+        existing = Self.stripTopLevelAssignments(existing, keys: ["model", "model_small_fast", "model_provider", "model_reasoning_effort"])
         existing = Self.stripManagedFreebuff(existing)
         existing = Self.stripTable(existing, named: "model_providers.freebuff")
         existing = existing.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,6 +115,9 @@ public struct ClientConfigWriter: Sendable {
                 : "\(descriptor.reasoningEfforts.joined(separator: "/"))\n"
         }
         result += "model = \"\(model)\"\n"
+        if let smallFastModel, !smallFastModel.isEmpty {
+            result += "model_small_fast = \"\(smallFastModel)\"\n"
+        }
         result += "model_provider = \"freebuff\"\n"
         if let descriptor, !descriptor.reasoningEfforts.isEmpty {
             result += "model_reasoning_effort = \"\(Self.defaultReasoningEffort(for: descriptor))\"\n"
@@ -157,13 +165,13 @@ public struct ClientConfigWriter: Sendable {
     /// Writes `~/.codex/config.toml` (merged) and mirrors the key into
     /// `~/.codex/auth.json`, returning a short summary.
     @discardableResult
-    public func writeCodexConfig(apiKey: String, model: String) throws -> String {
+    public func writeCodexConfig(apiKey: String, model: String, smallFastModel: String? = nil) throws -> String {
         let configURL = codexConfigURL
         let existed = FileManager.default.fileExists(atPath: configURL.path)
         try Self.backupIfNeeded(configURL)
         try Self.backupIfNeeded(codexAuthURL)
         try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try codexConfigContent(apiKey: apiKey, model: model).write(to: configURL, atomically: true, encoding: .utf8)
+        try codexConfigContent(apiKey: apiKey, model: model, smallFastModel: smallFastModel).write(to: configURL, atomically: true, encoding: .utf8)
         try codexAuthContent(apiKey: apiKey).write(to: codexAuthURL, atomically: true, encoding: .utf8)
         return existed
             ? "已更新 \(codexConfigPath)（Key 已写入 provider 配置，无需环境变量；原文件备份于同目录 *.freebuff-backup），重新打开终端后运行 codex"
@@ -174,6 +182,89 @@ public struct ClientConfigWriter: Sendable {
     /// versions that do not read `auth.json` for custom providers.
     public func codexExportCommand(apiKey: String) -> String {
         "export \(codexEnvVar)=\"\(apiKey)\""
+    }
+
+    // MARK: - Pi
+
+    /// Paths used by the Pi coding agent (`@earendil-works/pi-coding-agent`).
+    public var piModelsPath: String { "~/.pi/agent/models.json" }
+    public var piSettingsPath: String { "~/.pi/agent/settings.json" }
+
+    /// The Pi provider identifier registered in `models.json`. The one-click
+    /// writer owns the whole `freebuff` provider block, so re-runs stay
+    /// idempotent and never duplicate it.
+    public var piProviderID: String { "freebuff" }
+
+    private var piModelsURL: URL { homeDirectory.appendingPathComponent(".pi/agent/models.json") }
+    private var piSettingsURL: URL { homeDirectory.appendingPathComponent(".pi/agent/settings.json") }
+
+    /// The merged `~/.pi/agent/models.json` content. A `freebuff` provider
+    /// (OpenAI Chat Completions against the local bridge) replaces the previous
+    /// Freebuff block while every other provider the user defined is preserved.
+    ///
+    /// Only `id` is required per model; a non-empty display name and the
+    /// reasoning capability are attached so `/model` shows useful labels and
+    /// Pi only passes thinking/`reasoning_effort` params to models that accept
+    /// them. `authHeader: true` makes Pi send `Authorization: Bearer <apiKey>`
+    /// on every request — the same auth scheme the local bridge expects. The
+    /// local API key is a per-install random key (never a Freebuff authToken),
+    /// stored the same way the Codex provider embeds it in `config.toml`.
+    public func piModelsContent(apiKey: String, models: [ModelDescriptor] = ModelCatalog.sortedByGroup()) -> String {
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: piModelsURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = object
+        }
+        var providers = root["providers"] as? [String: Any] ?? [:]
+        let entries = models.map { model -> [String: Any] in
+            var entry: [String: Any] = ["id": model.id]
+            if let displayName = model.displayName, !displayName.isEmpty {
+                // 模型名带上权限档位（对齐 freebuff CLI 的 Unlimited / Premium 分组）。
+                entry["name"] = "\(displayName) · \(model.groupLabel)"
+            }
+            entry["reasoning"] = !model.reasoningEfforts.isEmpty
+            return entry
+        }
+        providers[piProviderID] = [
+            "name": "Freebuff",
+            "baseUrl": baseURL,
+            "api": "openai-completions",
+            "apiKey": apiKey,
+            "authHeader": true,
+            "models": entries,
+        ]
+        root["providers"] = providers
+        return Self.prettyJSON(root)
+    }
+
+    /// The merged `~/.pi/agent/settings.json`: the startup provider is pointed
+    /// at the Freebuff bridge and the startup model is set to the selection.
+    /// Any existing settings (theme, compaction, packages, …) are preserved.
+    public func piSettingsContent(model: String, provider: String? = nil) -> String {
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: piSettingsURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = object
+        }
+        root["defaultProvider"] = provider ?? piProviderID
+        root["defaultModel"] = model
+        return Self.prettyJSON(root)
+    }
+
+    /// Writes `~/.pi/agent/models.json` (merged provider list) and
+    /// `~/.pi/agent/settings.json` (merged defaults), returning a short summary.
+    @discardableResult
+    public func writePiConfig(apiKey: String, model: String, models: [ModelDescriptor] = ModelCatalog.sortedByGroup()) throws -> String {
+        let modelsURL = piModelsURL
+        let existed = FileManager.default.fileExists(atPath: modelsURL.path)
+        try Self.backupIfNeeded(modelsURL)
+        try Self.backupIfNeeded(piSettingsURL)
+        try FileManager.default.createDirectory(at: modelsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try piModelsContent(apiKey: apiKey, models: models).write(to: modelsURL, atomically: true, encoding: .utf8)
+        try piSettingsContent(model: model).write(to: piSettingsURL, atomically: true, encoding: .utf8)
+        return existed
+            ? "已更新 \(piModelsPath) 与 \(piSettingsPath)（原有 provider 与设置已合并，原文件备份于同目录 *.freebuff-backup），重新打开终端后运行 pi"
+            : "已创建 \(piModelsPath) 与 \(piSettingsPath)（默认 provider 已指向本地 Freebuff），重新打开终端后运行 pi"
     }
 
     // MARK: - Helpers
@@ -228,6 +319,7 @@ public struct ClientConfigWriter: Sendable {
                 let isBlockContent =
                     trimmed.hasPrefix("# 模型能力：")
                     || trimmed.hasPrefix("model = ")
+                    || trimmed.hasPrefix("model_small_fast = ")
                     || trimmed.hasPrefix("model_provider = ")
                     || trimmed.hasPrefix("model_reasoning_effort = ")
                     || trimmed.isEmpty

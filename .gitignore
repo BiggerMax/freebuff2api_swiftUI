@@ -4,3 +4,5 @@ dist/
 *.xcuserstate
 xcuserdata/
 .DS_Store
+.freebuff/
+.commandcode/
