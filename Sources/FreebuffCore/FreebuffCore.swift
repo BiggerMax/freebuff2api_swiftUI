@@ -2,8 +2,6 @@ import Foundation
 
 /// A single cached upstream session, surfaced in the settings UI so each account's
 /// occupied model slot and remaining time can be inspected and released manually.
-/// A single cached upstream session, surfaced in the settings UI so each account's
-/// occupied model slot and remaining time can be inspected and released manually.
 public struct ActiveSessionInfo: Sendable, Identifiable, Equatable {
     public let id: String
     public let maskedToken: String
@@ -50,7 +48,7 @@ public actor FreebuffService {
     public let server: LocalHTTPServer
 
     private var apiKey = "freebuff-default-key"
-    private var accountPool = AccountPool()
+    var accountPool = AccountPool()
     /// Upstream sessions, keyed by account token. One account holds at most one
     /// session at a time (upstream enforces a single active model session per
     /// account; switching models releases the previous session first).
@@ -58,17 +56,17 @@ public actor FreebuffService {
     /// 会话级粘性：conversationKey → 该会话当前锁定的账号（带打点时间）。让一次
     /// 客户端会话（同模型）固定复用一个账号，避免 Claude Code 这类并发客户端把
     /// 一次会话的多个请求轮询到不同账号、同时占用多个账号的 session。
-    private var conversationPins: [String: ConversationPin] = [:]
-    private static let conversationPinTTL: TimeInterval = 60 * 60
+    var conversationPins: [String: ConversationPin] = [:]
+    static let conversationPinTTL: TimeInterval = 60 * 60
     /// 会话级串行闸：同一会话（conversationKey）的请求从选号、建/复用 session
     /// 一直串行到响应流被完整消费（SSE 输出结束 / 非流式响应收集完毕），
     /// 全程在此排队——严格全程串行，一次会话绝不会同时占用多个账号的 session。
     /// 排队超过 `conversationGateTimeout` 秒（默认 60s）会放弃串行、按普通轮换
     /// 处理并照常更新会话 pin，避免卡死的上游响应流把整个会话的后续请求拖死。
-    private var conversationGates: [String: ConversationGate] = [:]
+    var conversationGates: [String: ConversationGate] = [:]
     /// 同会话请求在会话闸上排队的最长等待时间（秒）。超时后放弃串行，降级为
     /// 普通轮换（粘性 pin + 同模型 session 复用仍会让请求尽量落在同一账号）。
-    private var conversationGateTimeout: TimeInterval
+    var conversationGateTimeout: TimeInterval
     /// 单账号当日请求预算（0 = 不限）。超过上限的账号本轮轮换直接跳过，
     /// 控制每个账号的日请求量、摊薄风控特征（默认 1000 次/日）。
     private let accountDailyRequestCap: Int
@@ -79,6 +77,38 @@ public actor FreebuffService {
     /// 全局上游并发闸：限制同时在途的上游请求链数量。单连接 + HTTP/2 仍会
     /// 多路复用并发流，显式信号量把多会话/多账号的并发突发压到上限以内。
     private let upstreamGate: UpstreamGate
+    /// 全局上游并发上限（默认 2，可配 1–4；1 = 全局串行，免费档最稳）。
+    public func setMaxUpstreamConcurrency(_ value: Int) async {
+        await upstreamGate.setLimit(value)
+    }
+
+    public func upstreamConcurrencyLimit() async -> Int {
+        await upstreamGate.currentLimit()
+    }
+
+    /// 请求未指定思考档位时的全局默认值（nil = 跟随上游）。
+    /// 注入时按各模型可用档位过滤：模型 ladder 里没有该档就不注，
+    /// 无档位模型（如 MiniMax）永远不受影响。
+    public var defaultReasoningEffort: String?
+
+    public func setDefaultReasoningEffort(_ value: String?) {
+        if let v = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !v.isEmpty, Self.reasoningEffortRank.contains(v) {
+            defaultReasoningEffort = v
+        } else {
+            defaultReasoningEffort = nil
+        }
+    }
+
+    /// 默认档对指定模型是否可注（ladder 包含才注）。
+    static func defaultReasoningEffortForModel(_ model: String, default defaultEffort: String?) -> String? {
+        guard let d = defaultEffort?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !d.isEmpty,
+              let allowed = ModelCatalog.reasoningEfforts[model], !allowed.isEmpty,
+              allowed.contains(d)
+        else { return nil }
+        return d
+    }
     /// run 链缓存（对齐 workers runCache，TTL 10 分钟）。
     private var runCache: [String: CachedRun] = [:]
     /// workers：实测 run_id 可跨请求复用（上游只校验存在性），10 分钟缓存省两次上游调用。
@@ -88,10 +118,11 @@ public actor FreebuffService {
     private let tunnelUsage: TunnelUsageTracker
     private let accountUsage: AccountUsageTracker
     private static let sessionReaperInterval: TimeInterval = 60
-    /// Upstream session that has not served a request within this window is
-    /// automatically reclaimed by the background reaper. 10 minutes matches the
-    /// "reclaim after 10 minutes without response" policy.
-    private static let idleSessionLifetime: TimeInterval = 10 * 60
+    // NOTE：reaper 只回收“已过期”（expiresAt <= now）的 session，绝不按 idle 时长
+    // 主动删除。原因：上游按 session 创建次数计费（premium 池每天仅 4 次），一次
+    // idle 删除 = 下一次请求强制重建 = 白烧一次额度；而占着 slot 不额外花钱，
+    // 且切模型时 ensureSession 已显式 DELETE 旧 session。之前的 10 分钟 idle 回收
+    // 会让低频使用的 premium 账号额度消耗翻倍。
     private var sessionReaperTask: Task<Void, Never>?
 
     private struct SessionInfo: Sendable {
@@ -102,98 +133,28 @@ public actor FreebuffService {
         let lastUsedAt: Date
     }
 
-    private struct ConversationPin: Sendable {
-        let token: String
-        let pinnedAt: Date
-    }
-
-    /// 每会话一个 FIFO 闸：acquire 时若已被占用则挂起排队（最多等 `timeout`，
-    /// 超时返回 false 由调用方放弃排队、按普通轮换处理），release 时把所有权
-    /// 交给队首。保证同一 key 的临界区严格串行；超时放行的请求不持有闸、
-    /// 不参与串行（属于降级模式，避免卡死的上游响应流把整个会话拖死）。
-    private final class ConversationGate: @unchecked Sendable {
-        /// 队列中的等待者：以实例身份作为“谁有资格被 release 唤醒”的凭据，
-        /// 超时哨兵从队列移除自己即自动失去唤醒资格，杜绝重复 resume。
-        private final class Waiter {
-            let continuation: CheckedContinuation<Bool, Never>
-            init(continuation: CheckedContinuation<Bool, Never>) {
-                self.continuation = continuation
-            }
-        }
-
-        private let lock = NSLock()
-        private var isLocked = false
-        private var waiters: [Waiter] = []
-
-        /// 尝试获取闸。闸空闲时立即返回 true（成为唯一持有者）；被占用时排队，
-        /// 等待超过 `timeout` 秒仍未获准则把自己移出队列并返回 false。
-        /// 返回 false 的调用方**没有**持有闸，其后续流式响应不得调用 release。
-        func acquire(timeout: TimeInterval) async -> Bool {
-            await withCheckedContinuation { continuation in
-                lock.lock()
-                if isLocked {
-                    let waiter = Waiter(continuation: continuation)
-                    waiters.append(waiter)
-                    lock.unlock()
-                    // 超时哨兵：到时若仍在队列中（尚未被 release 唤醒），
-                    // 先移除自己再通知调用方放弃排队（移除与唤醒互斥，
-                    // 保证 continuation 恰好被 resume 一次）。
-                    Task {
-                        try? await Task.sleep(for: .seconds(timeout))
-                        if self.removeWaiterIfQueued(waiter) {
-                            continuation.resume(returning: false)
-                        }
-                    }
-                } else {
-                    isLocked = true
-                    lock.unlock()
-                    continuation.resume(returning: true)
-                }
-            }
-        }
-
-        /// 若等待者仍在队列中则移除并返回 true（调用方随后 resume 它，此时
-        /// 它已丧失被 release 唤醒的资格）；已被 release 弹出则返回 false。
-        private func removeWaiterIfQueued(_ waiter: Waiter) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            guard let index = waiters.firstIndex(where: { $0 === waiter }) else { return false }
-            waiters.remove(at: index)
-            return true
-        }
-
-        func release() {
-            var next: CheckedContinuation<Bool, Never>?
-            lock.lock()
-            if let first = waiters.first {
-                waiters.removeFirst()
-                next = first.continuation
-                // isLocked 保持 true：所有权直接交给队首等待者。
-            } else {
-                isLocked = false
-            }
-            lock.unlock()
-            next?.resume(returning: true)
-        }
-
-        var isEmpty: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return !isLocked && waiters.isEmpty
-        }
-    }
-
     /// 全局在途并发闸（信号量）：limit 个并发位，超出的调用方排队等待；
     /// 请求链（session 建/复用 → run → SSE 流）全程持有一个位，流的消费/失败
-    /// 终止后才释放。`limit <= 1` 时退化为全局串行。
+    /// 终止后才释放。`limit <= 1` 时退化为全局串行。可经
+    /// `setMaxUpstreamConcurrency` 在运行时调整（免费档建议 1–2）。
     private actor UpstreamGate {
-        private let limit: Int
+        private var limit: Int
         private var active = 0
         private var waiters: [CheckedContinuation<Void, Never>] = []
 
         init(limit: Int) {
-            self.limit = max(1, limit)
+            self.limit = Self.clamped(limit)
         }
+
+        static func clamped(_ value: Int) -> Int {
+            min(max(value, 1), 4)
+        }
+
+        func setLimit(_ value: Int) {
+            limit = Self.clamped(value)
+        }
+
+        func currentLimit() -> Int { limit }
 
         func acquire() async {
             if active < limit {
@@ -226,23 +187,6 @@ public actor FreebuffService {
         let runID: String
     }
 
-    private struct AssistantToolCall: Sendable {
-        let index: Int
-        var id: String
-        var name: String
-        var arguments: String
-    }
-
-    private struct AssistantDelta: Sendable {
-        let text: String?
-        let toolCalls: [AssistantToolCall]
-    }
-
-    private struct CollectedAssistant: Sendable {
-        let text: String
-        let toolCalls: [AssistantToolCall]
-    }
-
     public init(
         server: LocalHTTPServer = LocalHTTPServer(),
         upstreamBaseURL: URL = URL(string: "https://www.codebuff.com")!,
@@ -250,6 +194,11 @@ public actor FreebuffService {
         accountUsage: AccountUsageTracker = AccountUsageTracker(),
         conversationGateTimeout: TimeInterval = 60,
         accountDailyRequestCap: Int = 1000,
+        // 全局在途上限保持 2（不要降到 1）：一条被卡死的上游响应流会一直占着
+        // 槽位，会话闸超时降级与其它会话的请求必须各有槽位才能继续进展，否则
+        // 全局串行会被单个卡死流拖死（客户端超时→重试→上游压力更大）。
+        // 同会话的串行仍由会话闸 + 粘性 pin 保证（绝不同时占用多账号）；
+        // 跨会话并发经 LRU/粘性落在不同账号，各自复用自己的单 session。
         maxUpstreamConcurrency: Int = 2
     ) {
         self.upstream = UpstreamClient(baseURL: upstreamBaseURL)
@@ -287,10 +236,10 @@ public actor FreebuffService {
         server.stop()
     }
 
-    /// Runs a background loop that periodically releases upstream sessions that
-    /// have been idle for a while, so a leftover session from a previous model
-    /// no longer holds the account's single session slot or sits inside the
-    /// daily premium session budget after a model switch.
+    /// Runs a background loop that periodically drops expired upstream sessions
+    /// from the local cache (and best-effort DELETEs them upstream), so stale
+    /// cache entries never resurrect a dead instance id into a 428->recreate
+    /// loop. Live sessions are never touched, however idle.
     private func startSessionReaper() {
         guard sessionReaperTask == nil else { return }
         sessionReaperTask = Task { [weak self] in
@@ -302,14 +251,15 @@ public actor FreebuffService {
         }
     }
 
-    /// Deletes upstream sessions idle longer than the threshold and drops cached
-    /// entries whose upstream session has already expired. Best-effort: a failed
-    /// DELETE is ignored, but the local cache entry is still removed.
+    /// Deletes upstream sessions whose upstream expiry has passed and drops the
+    /// local cache entry. Expiry-only: never deletes a live session for being
+    /// idle (that would force a quota-burning recreate on the next request).
+    /// Best-effort: a failed DELETE is ignored, but the local cache entry is
+    /// still removed.
     func reapIdleSessions(now: Date = Date()) async {
-        let cutoff = now.addingTimeInterval(-Self.idleSessionLifetime)
         let staleKeys = sessions.keys.filter { key in
             guard let session = sessions[key] else { return false }
-            return session.lastUsedAt < cutoff || session.expiresAt <= now
+            return session.expiresAt <= now
         }
         for key in staleKeys {
             guard let session = sessions[key] else { continue }
@@ -420,12 +370,6 @@ public actor FreebuffService {
         }
     }
 
-    public func complete(messages: [ChatMessage], model: String) async throws -> String {
-        let payload = messages.map { ["role": $0.role.rawValue, "content": $0.content] as [String: Any] }
-        let stream = try await makeChatStream(messages: payload, model: model)
-        return try await collectAssistantText(from: stream)
-    }
-
     private func handle(_ request: LocalHTTPRequest) async -> LocalHTTPResponse {
         let shouldTrack = publicMode && request.method != "OPTIONS"
         if shouldTrack {
@@ -435,8 +379,9 @@ public actor FreebuffService {
         let response = await route(request)
         let logged = shouldTrack ? trackedResponse(response) : response
         // One line per request so misbehaving clients (LobeChat, pi,
-        // cc-router, …) can be diagnosed from stdout/console logs.
-        print("[freebuff2api] \(request.method) \(request.path) -> \(logged.status)")
+        // cc-router, …) can be diagnosed from the unified log channel. GUI 启动时
+        // stdout 指向 /dev/null，终端启动则刷屏；统一走落盘日志与冷却/降级记录一致。
+        Self.appendDiagnosticLog("\(request.method) \(request.path) -> \(logged.status)")
         return logged
     }
 
@@ -448,6 +393,15 @@ public actor FreebuffService {
             return .text(status: 200, body: healthJSON())
         }
         if publicMode, request.method != "OPTIONS", request.path != "/healthz" {
+            // 公网请求必须携带有效的本地 API Key（Authorization: Bearer 或
+            // x-api-key），否则 401。隧道 URL 会被复制/扫码分享，仅靠开启时的
+            // 强度门禁拦不住拿到地址的人；不校验等于把账号额度免费送给全网。
+            guard authorized(request) else {
+                if isAnthropicPath(request.path) {
+                    return anthropicError(status: 401, type: "authentication_error", message: "Invalid API key")
+                }
+                return .text(status: 401, body: "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"invalid_request_error\"}}")
+            }
             let clientIP = Self.clientIP(from: request)
             guard await rateLimiter.allow(clientIP) else {
                 if isAnthropicPath(request.path) {
@@ -463,8 +417,9 @@ public actor FreebuffService {
         // The local listener is bound to 127.0.0.1 and intentionally does not
         // require an API key. This supports clients such as Reasonix that send
         // discovery and completion requests without Authorization headers.
-        // Public exposure remains protected by the tunnel's strong-key gate and
-        // public-mode rate limiting; do not bind this server to a LAN address.
+        // Public exposure is key-enforced + rate-limited above (publicMode), so
+        // unauthenticated requests only reach this point on loopback; do not
+        // bind this server to a LAN address.
         // Clients may be configured with either the origin URL or an origin
         // ending in `/v1`. Normalize both forms so `/v1/v1/...` still reaches
         // the OpenAI-compatible handlers (Reasonix appends `/v1` itself).
@@ -496,8 +451,11 @@ public actor FreebuffService {
                         await tracker.recordResponse(bytesOut: Int64(chunk.count))
                         continuation.yield(chunk)
                     }
+                    await tracker.flush()
                     continuation.finish()
                 } catch {
+                    // 流被取消/中断时也把已累计的流量落盘。
+                    await tracker.flush()
                     continuation.finish(throwing: error)
                 }
             }
@@ -505,6 +463,8 @@ public actor FreebuffService {
         return LocalHTTPResponse(status: response.status, headers: response.headers, body: body)
     }
 
+    /// 校验本地 API Key（Authorization: Bearer 或 x-api-key）。只在公网模式下
+    /// 被 route() 调用；回环流量免鉴权（同一台机器的用户即可信主体）。
     private func authorized(_ request: LocalHTTPRequest) -> Bool {
         let expected = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if expected.isEmpty { return false }
@@ -541,7 +501,7 @@ public actor FreebuffService {
 
     /// workers 形状的“模型不可用”错误：400 unsupported_model。
     private func unsupportedModelResponse(_ model: String) -> LocalHTTPResponse {
-        .text(status: 400, body: "{\"error\":{\"message\":\"Model not available: \(escapeJSON(model))\",\"type\":\"unsupported_model\"}}")
+        .text(status: 400, body: "{\"error\":{\"message\":\"Model not available: \(Self.escapeJSON(model))\",\"type\":\"unsupported_model\"}}")
     }
 
     private func handleChatCompletions(_ request: LocalHTTPRequest) async -> LocalHTTPResponse {
@@ -568,6 +528,7 @@ public actor FreebuffService {
             let completed = try await collectAssistant(from: stream)
             var message: [String: Any] = ["role": "assistant", "content": completed.text]
             if !completed.toolCalls.isEmpty { message["tool_calls"] = openAIToolCalls(completed.toolCalls) }
+            let completionTokens = max(1, completed.text.split { $0 == " " || $0 == "\n" }.count)
             let response: [String: Any] = [
                 "id": "chatcmpl-\(UUID().uuidString)",
                 "object": "chat.completion",
@@ -580,8 +541,8 @@ public actor FreebuffService {
                 ]],
                 "usage": [
                     "prompt_tokens": 0,
-                    "completion_tokens": max(1, completed.text.split { $0 == " " || $0 == "\n" }.count),
-                    "total_tokens": 0,
+                    "completion_tokens": completionTokens,
+                    "total_tokens": completionTokens,
                 ],
             ]
             return try jsonResponse(response)
@@ -596,9 +557,9 @@ public actor FreebuffService {
             case .unsupportedModelCombo, .noUsableAccounts: status = 400; type = "unsupported_model"
             default: status = 502; type = "upstream_error"
             }
-            return .text(status: status, body: "{\"error\":{\"message\":\"\(escapeJSON(error.localizedDescription))\",\"type\":\"\(type)\"}}")
+            return .text(status: status, body: "{\"error\":{\"message\":\"\(Self.escapeJSON(Self.clientMessage(for: error)))\",\"type\":\"\(type)\"}}")
         } catch {
-            return .text(status: 502, body: "{\"error\":{\"message\":\"\(escapeJSON(error.localizedDescription))\",\"type\":\"upstream_error\"}}")
+            return .text(status: 502, body: "{\"error\":{\"message\":\"\(Self.escapeJSON(Self.clientMessage(for: error)))\",\"type\":\"upstream_error\"}}")
         }
     }
 
@@ -624,10 +585,10 @@ public actor FreebuffService {
                     body: makeResponsesStream(from: stream, model: model)
                 )
             }
-            let text = try await collectAssistantText(from: stream)
-            return try jsonResponse(responseObject(model: model, text: text))
+            let completed = try await collectAssistant(from: stream)
+            return try jsonResponse(responseObject(model: model, text: completed.text, toolCalls: completed.toolCalls))
         } catch {
-            return .text(status: 502, body: "{\"error\":{\"message\":\"\(escapeJSON(error.localizedDescription))\",\"type\":\"upstream_error\"}}")
+            return .text(status: 502, body: "{\"error\":{\"message\":\"\(Self.escapeJSON(Self.clientMessage(for: error)))\",\"type\":\"upstream_error\"}}")
         }
     }
 
@@ -651,10 +612,18 @@ public actor FreebuffService {
         let requestedModel = json["model"] as? String ?? ModelCatalog.defaultModelID
         // Anthropic-compatible clients usually send Claude model names. The
         // upstream only accepts Freebuff model IDs, so resolve aliases before
-        // creating the session and building the upstream payload.
-        let model = anthropicModelID(for: requestedModel)
+        // creating the session and building the upstream payload. 未知模型显式
+        // 拒绝——绝不静默跑默认模型（用户请求 A 实际跑 B 是静默数据丢失）。
+        guard let model = anthropicModelID(for: requestedModel) else {
+            return unsupportedModelResponse(requestedModel)
+        }
         // 模型可用性校验与 OpenAI 路径一致（对齐 workers：暂停/未知显式拒绝）。
         guard isModelAvailable(model) else { return unsupportedModelResponse(model) }
+        // 视觉/媒体内容块上游不支持：静默丢弃会让模型"看不到"客户端已发送的
+        // 内容，显式 400 而不是假装成功。
+        if Self.anthropicHasUnsupportedContent(json) {
+            return anthropicError(status: 400, type: "invalid_request_error", message: "Unsupported content block: vision/media content is not supported by this bridge")
+        }
         let messages = anthropicMessages(from: json)
         let system = contentText(json["system"])
         var openAIMessages: [[String: Any]] = []
@@ -681,7 +650,7 @@ public actor FreebuffService {
             let completed = try await collectAssistant(from: stream)
             return try jsonResponse(anthropicResponse(model: model, text: completed.text, toolCalls: completed.toolCalls))
         } catch {
-            return anthropicError(status: 502, type: "api_error", message: error.localizedDescription)
+            return anthropicError(status: 502, type: "api_error", message: Self.clientMessage(for: error))
         }
     }
 
@@ -700,6 +669,27 @@ public actor FreebuffService {
             }
         }
         return messages
+    }
+
+    /// Anthropic 内容块类型白名单：text/input_text/tool_use/tool_result 会被转换，
+    /// thinking/redacted_thinking 是 SDK 回传的思考块（安全忽略）；其余类型
+    /// （image/document/video/audio 等）上游不支持，显式 400 而不是静默丢弃。
+    private static let anthropicSupportedBlockTypes: Set<String> = [
+        "text", "input_text", "tool_use", "tool_result", "thinking", "redacted_thinking",
+    ]
+
+    /// 请求 messages 中是否包含上游不支持的内容块类型。
+    static func anthropicHasUnsupportedContent(_ json: [String: Any]) -> Bool {
+        guard let rawMessages = json["messages"] as? [[String: Any]] else { return false }
+        for message in rawMessages {
+            guard let blocks = message["content"] as? [[String: Any]] else { continue }
+            for block in blocks {
+                if let type = block["type"] as? String, !anthropicSupportedBlockTypes.contains(type) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func anthropicMessages(from json: [String: Any]) -> [[String: Any]] {
@@ -741,12 +731,27 @@ public actor FreebuffService {
                 }
             }
 
-            if !textParts.isEmpty || !toolCalls.isEmpty {
-                var assistantMessage: [String: Any] = ["role": role]
-                if !textParts.isEmpty { assistantMessage["content"] = textParts.joined(separator: "\n") }
-                else { assistantMessage["content"] = NSNull() }
-                if !toolCalls.isEmpty { assistantMessage["tool_calls"] = toolCalls }
-                result.append(assistantMessage)
+            // 消息包装规则（上游 OpenAI 兼容层对 content 有严格校验，实测如下）：
+            // - 有文本 → content 用文本；
+            // - assistant 有 tool_calls 无文本 → content 置 null（OpenAI 标准形态，上游接受）；
+            // - assistant 仅有 thinking 等忽略块 → content 置空串 ""（null 会被上游整体
+            //   拒绝：“Invalid assistant message: content or tool_calls must be set”），
+            //   同时维持 role 序列（assistant → user）不被破坏；
+            // - user 仅有 tool_result → 不生成包装消息（null content 会被上游拒绝：
+            //   “content should be a string or a list”），工具结果由下方独立的
+            //   role=tool 消息承载。
+            let needsWrapper = !textParts.isEmpty || !toolCalls.isEmpty || (role == "assistant" && !blocks.isEmpty)
+            if needsWrapper {
+                var wrapped: [String: Any] = ["role": role]
+                if !textParts.isEmpty {
+                    wrapped["content"] = textParts.joined(separator: "\n")
+                } else if !toolCalls.isEmpty {
+                    wrapped["content"] = NSNull()
+                } else {
+                    wrapped["content"] = ""
+                }
+                if !toolCalls.isEmpty { wrapped["tool_calls"] = toolCalls }
+                result.append(wrapped)
             }
             if !toolResults.isEmpty { result.append(contentsOf: toolResults) }
         }
@@ -774,12 +779,13 @@ public actor FreebuffService {
         return "auto"
     }
 
-    private func anthropicModelID(for requestedModel: String) -> String {
+    /// 解析 Anthropic 模型名 → Freebuff 模型 ID。精确匹配或"xxx/claude 名"后缀
+    /// 匹配；未知模型返回 nil，由调用方显式 400（绝不静默映射到默认模型）。
+    private func anthropicModelID(for requestedModel: String) -> String? {
         let trimmed = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if let exact = ModelCatalog.local.first(where: { $0.id == trimmed }) {
             return exact.id
         }
-
         let shortName = trimmed
             .replacingOccurrences(of: "anthropic/", with: "", options: [.caseInsensitive])
             .lowercased()
@@ -788,14 +794,10 @@ public actor FreebuffService {
         }) {
             return suffixMatch.id
         }
-
-        // Keep the Anthropic adapter usable with clients whose model is
-        // configured as a Claude name (for example claude-sonnet-4-*).
-        // This is the same compatibility behavior as the legacy adapter.
-        return ModelCatalog.defaultModelID
+        return nil
     }
 
-    private func contentText(_ value: Any?) -> String {
+    func contentText(_ value: Any?) -> String {
         if let text = value as? String { return text }
         if let blocks = value as? [[String: Any]] {
             return blocks.compactMap { block in
@@ -807,22 +809,35 @@ public actor FreebuffService {
         return ""
     }
 
-    private func responseObject(model: String, text: String, id: String? = nil) -> [String: Any] {
+    private func responseObject(model: String, text: String, id: String? = nil, toolCalls: [AssistantToolCall] = []) -> [String: Any] {
         let responseID = id ?? "resp_\(UUID().uuidString)"
+        var output: [[String: Any]] = [[
+            "id": "msg_\(UUID().uuidString)",
+            "type": "message",
+            "role": "assistant",
+            "content": [["type": "output_text", "text": text, "annotations": []]],
+        ]]
+        // 非流式与流式行为对齐：上游返回工具调用时输出 function_call 条目。
+        for call in toolCalls {
+            output.append([
+                "id": "fc_\(UUID().uuidString)",
+                "type": "function_call",
+                "status": "completed",
+                "name": call.name,
+                "arguments": call.arguments,
+                "call_id": call.id.isEmpty ? "call_\(call.index)" : call.id,
+            ])
+        }
+        let outputTokens = max(1, (text.count / 4) + toolCalls.count)
         return [
             "id": responseID,
             "object": "response",
             "status": "completed",
             "created_at": Int(Date().timeIntervalSince1970),
             "model": model,
-            "output": [[
-                "id": "msg_\(UUID().uuidString)",
-                "type": "message",
-                "role": "assistant",
-                "content": [["type": "output_text", "text": text, "annotations": []]],
-            ]],
+            "output": output,
             "output_text": text,
-            "usage": ["input_tokens": 0, "output_tokens": max(1, text.count / 4), "total_tokens": max(1, text.count / 4)],
+            "usage": ["input_tokens": 0, "output_tokens": outputTokens, "total_tokens": outputTokens],
         ]
     }
 
@@ -845,275 +860,6 @@ public actor FreebuffService {
         ]
     }
 
-    /// Streams a Responses-API-compatible SSE sequence. Codex and other
-    /// Responses clients discard `output_text.delta` events unless an output
-    /// item and content part were announced first (`response.output_item.added`
-    /// then `response.content_part.added`); without them the CLI shows no
-    /// output at all. Function calls are announced the same way and streamed
-    /// via `response.function_call_arguments.delta`.
-    private func makeResponsesStream(from stream: AsyncThrowingStream<Data, Error>, model: String) -> AsyncThrowingStream<Data, Error> {
-        AsyncThrowingStream { continuation in
-            Task {
-                let responseID = "resp_\(UUID().uuidString)"
-                if let created = try? JSONSerialization.data(withJSONObject: ["type": "response.created", "response": ["id": responseID, "object": "response", "status": "in_progress", "model": model]]) {
-                    continuation.yield(sseEvent(name: "response.created", data: created))
-                }
-                func emit(_ event: String, _ object: [String: Any]) {
-                    if let data = try? JSONSerialization.data(withJSONObject: object) {
-                        continuation.yield(sseEvent(name: event, data: data))
-                    }
-                }
-                // Ordered output items in first-appearance order: nil == text item,
-                // otherwise the upstream tool-call index.
-                var itemOrder: [Int?] = []
-                // Text item state.
-                var textItemID: String?
-                var textOutputIndex: Int?
-                var textArguments = ""
-                // Tool-call item state keyed by upstream tool index.
-                var toolItems: [Int: (id: String, index: Int, name: String, callID: String, arguments: String)] = [:]
-                var nextOutputIndex = 0
-                func startTextItem() {
-                    guard textItemID == nil else { return }
-                    let id = "msg_\(UUID().uuidString)"
-                    let index = nextOutputIndex
-                    nextOutputIndex += 1
-                    textItemID = id
-                    textOutputIndex = index
-                    itemOrder.append(nil)
-                    emit("response.output_item.added", [
-                        "type": "response.output_item.added",
-                        "output_index": index,
-                        "item": ["id": id, "type": "message", "role": "assistant", "status": "in_progress", "content": []],
-                    ])
-                    emit("response.content_part.added", [
-                        "type": "response.content_part.added",
-                        "item_id": id,
-                        "output_index": index,
-                        "content_index": 0,
-                        "part": ["type": "output_text", "text": "", "annotations": []],
-                    ])
-                }
-                func startToolItem(_ call: AssistantToolCall) {
-                    guard toolItems[call.index] == nil else { return }
-                    let id = "fc_\(UUID().uuidString)"
-                    let index = nextOutputIndex
-                    nextOutputIndex += 1
-                    toolItems[call.index] = (id: id, index: index, name: call.name, callID: call.id, arguments: "")
-                    itemOrder.append(call.index)
-                    emit("response.output_item.added", [
-                        "type": "response.output_item.added",
-                        "output_index": index,
-                        "item": ["id": id, "type": "function_call", "status": "in_progress", "name": call.name, "arguments": "", "call_id": call.id],
-                    ])
-                }
-                do {
-                    for try await chunk in stream {
-                        for delta in assistantDeltas(from: chunk) {
-                            if let text = delta.text, !text.isEmpty {
-                                startTextItem()
-                                textArguments += text
-                                emit("response.output_text.delta", [
-                                    "type": "response.output_text.delta",
-                                    "item_id": textItemID!,
-                                    "output_index": textOutputIndex!,
-                                    "content_index": 0,
-                                    "delta": text,
-                                ])
-                            }
-                            for call in delta.toolCalls {
-                                startToolItem(call)
-                                toolItems[call.index]!.arguments += call.arguments
-                                emit("response.function_call_arguments.delta", [
-                                    "type": "response.function_call_arguments.delta",
-                                    "item_id": toolItems[call.index]!.id,
-                                    "output_index": toolItems[call.index]!.index,
-                                    "delta": call.arguments,
-                                ])
-                            }
-                        }
-                    }
-                    // Closing events in output-index order.
-                    for key in itemOrder {
-                        if let key {
-                            let item = toolItems[key]!
-                            emit("response.function_call_arguments.done", [
-                                "type": "response.function_call_arguments.done",
-                                "item_id": item.id,
-                                "output_index": item.index,
-                                "arguments": item.arguments,
-                            ])
-                            emit("response.output_item.done", [
-                                "type": "response.output_item.done",
-                                "output_index": item.index,
-                                "item": [
-                                    "id": item.id,
-                                    "type": "function_call",
-                                    "status": "completed",
-                                    "name": item.name,
-                                    "arguments": item.arguments,
-                                    "call_id": item.callID,
-                                ],
-                            ])
-                        } else if let id = textItemID, let index = textOutputIndex {
-                            emit("response.output_text.done", [
-                                "type": "response.output_text.done",
-                                "item_id": id,
-                                "output_index": index,
-                                "content_index": 0,
-                                "text": textArguments,
-                            ])
-                            emit("response.content_part.done", [
-                                "type": "response.content_part.done",
-                                "item_id": id,
-                                "output_index": index,
-                                "content_index": 0,
-                                "part": ["type": "output_text", "text": textArguments, "annotations": []],
-                            ])
-                            emit("response.output_item.done", [
-                                "type": "response.output_item.done",
-                                "output_index": index,
-                                "item": [
-                                    "id": id,
-                                    "type": "message",
-                                    "status": "completed",
-                                    "role": "assistant",
-                                    "content": [["type": "output_text", "text": textArguments, "annotations": []]],
-                                ],
-                            ])
-                        }
-                    }
-                    // Full output array for response.completed.
-                    var output: [[String: Any]] = []
-                    for key in itemOrder {
-                        if let key {
-                            let item = toolItems[key]!
-                            output.append([
-                                "id": item.id,
-                                "type": "function_call",
-                                "status": "completed",
-                                "name": item.name,
-                                "arguments": item.arguments,
-                                "call_id": item.callID,
-                            ])
-                        } else if let id = textItemID {
-                            output.append([
-                                "id": id,
-                                "type": "message",
-                                "status": "completed",
-                                "role": "assistant",
-                                "content": [["type": "output_text", "text": textArguments, "annotations": []]],
-                            ])
-                        }
-                    }
-                    emit("response.completed", [
-                        "type": "response.completed",
-                        "response": [
-                            "id": responseID,
-                            "object": "response",
-                            "status": "completed",
-                            "created_at": Int(Date().timeIntervalSince1970),
-                            "model": model,
-                            "output": output,
-                            "output_text": textArguments,
-                            "usage": ["input_tokens": 0, "output_tokens": max(1, textArguments.count / 4), "total_tokens": max(1, textArguments.count / 4)],
-                        ],
-                    ])
-                    continuation.finish()
-                } catch { continuation.finish(throwing: error) }
-            }
-        }
-    }
-
-    private func makeAnthropicStream(from stream: AsyncThrowingStream<Data, Error>, model: String) -> AsyncThrowingStream<Data, Error> {
-        AsyncThrowingStream { continuation in
-            Task {
-                let messageID = "msg_\(UUID().uuidString)"
-                let start: [String: Any] = ["type": "message_start", "message": ["id": messageID, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": NSNull(), "stop_sequence": NSNull(), "usage": ["input_tokens": 0, "output_tokens": 0]]]
-                if let data = try? JSONSerialization.data(withJSONObject: start) { continuation.yield(sseEvent(name: "message_start", data: data)) }
-                var nextBlockIndex = 0
-                var textBlockIndex: Int?
-                var toolBlockIndexes: [Int: Int] = [:]
-                var sawToolCall = false
-                do {
-                    for try await chunk in stream {
-                        for delta in assistantDeltas(from: chunk) {
-                            if let text = delta.text, !text.isEmpty {
-                                if textBlockIndex == nil {
-                                    textBlockIndex = nextBlockIndex
-                                    nextBlockIndex += 1
-                                    let payload: [String: Any] = ["type": "content_block_start", "index": textBlockIndex!, "content_block": ["type": "text", "text": ""]]
-                                    if let data = try? JSONSerialization.data(withJSONObject: payload) { continuation.yield(sseEvent(name: "content_block_start", data: data)) }
-                                }
-                                let payload: [String: Any] = ["type": "content_block_delta", "index": textBlockIndex!, "delta": ["type": "text_delta", "text": text]]
-                                if let data = try? JSONSerialization.data(withJSONObject: payload) { continuation.yield(sseEvent(name: "content_block_delta", data: data)) }
-                            }
-                            for call in delta.toolCalls {
-                                sawToolCall = true
-                                if let textIndex = textBlockIndex {
-                                    if let data = try? JSONSerialization.data(withJSONObject: ["type": "content_block_stop", "index": textIndex]) { continuation.yield(sseEvent(name: "content_block_stop", data: data)) }
-                                    textBlockIndex = nil
-                                }
-                                if toolBlockIndexes[call.index] == nil {
-                                    let blockIndex = nextBlockIndex
-                                    nextBlockIndex += 1
-                                    toolBlockIndexes[call.index] = blockIndex
-                                    let payload: [String: Any] = ["type": "content_block_start", "index": blockIndex, "content_block": ["type": "tool_use", "id": call.id.isEmpty ? "tool_call_\(call.index)" : call.id, "name": call.name, "input": [:]]]
-                                    if let data = try? JSONSerialization.data(withJSONObject: payload) { continuation.yield(sseEvent(name: "content_block_start", data: data)) }
-                                }
-                                if !call.arguments.isEmpty, let blockIndex = toolBlockIndexes[call.index] {
-                                    let payload: [String: Any] = ["type": "content_block_delta", "index": blockIndex, "delta": ["type": "input_json_delta", "partial_json": call.arguments]]
-                                    if let data = try? JSONSerialization.data(withJSONObject: payload) { continuation.yield(sseEvent(name: "content_block_delta", data: data)) }
-                                }
-                            }
-                        }
-                    }
-                    if let textIndex = textBlockIndex, let data = try? JSONSerialization.data(withJSONObject: ["type": "content_block_stop", "index": textIndex]) { continuation.yield(sseEvent(name: "content_block_stop", data: data)) }
-                    for blockIndex in toolBlockIndexes.values.sorted() {
-                        if let data = try? JSONSerialization.data(withJSONObject: ["type": "content_block_stop", "index": blockIndex]) { continuation.yield(sseEvent(name: "content_block_stop", data: data)) }
-                    }
-                    let stopReason = sawToolCall ? "tool_use" : "end_turn"
-                    if let data = try? JSONSerialization.data(withJSONObject: ["type": "message_delta", "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()], "usage": ["output_tokens": 0]]) { continuation.yield(sseEvent(name: "message_delta", data: data)) }
-                    if let data = try? JSONSerialization.data(withJSONObject: ["type": "message_stop"]) { continuation.yield(sseEvent(name: "message_stop", data: data)) }
-                    continuation.finish()
-                } catch { continuation.finish(throwing: error) }
-            }
-        }
-    }
-
-    private func assistantDeltas(from chunk: Data) -> [AssistantDelta] {
-        let text = String(decoding: chunk, as: UTF8.self)
-        return text.components(separatedBy: "\n").compactMap { line in
-            guard line.hasPrefix("data:") else { return nil }
-            let value = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            guard value != "[DONE]", let data = value.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = object["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any]
-            else { return nil }
-            var toolCalls: [AssistantToolCall] = []
-            if let rawCalls = delta["tool_calls"] as? [[String: Any]] {
-                for rawCall in rawCalls {
-                    let index = rawCall["index"] as? Int ?? 0
-                    let function = rawCall["function"] as? [String: Any]
-                    toolCalls.append(AssistantToolCall(
-                        index: index,
-                        id: rawCall["id"] as? String ?? "",
-                        name: function?["name"] as? String ?? "",
-                        arguments: function?["arguments"] as? String ?? ""
-                    ))
-                }
-            }
-            return AssistantDelta(text: delta["content"] as? String, toolCalls: toolCalls)
-        }
-    }
-
-    private func sseEvent(name: String, data: Data) -> Data {
-        var result = Data("event: \(name)\n".utf8)
-        result.append(Data("data: \(String(decoding: data, as: UTF8.self))\n\n".utf8))
-        return result
-    }
-
     private static func clientIP(from request: LocalHTTPRequest) -> String {
         if let ip = request.header("cf-connecting-ip"), !ip.isEmpty { return ip }
         if let forwarded = request.header("x-forwarded-for"), let first = forwarded.split(separator: ",").first {
@@ -1128,7 +874,7 @@ public actor FreebuffService {
     }
 
     private func anthropicError(status: Int, type: String, message: String) -> LocalHTTPResponse {
-        let body = "{\"type\":\"error\",\"error\":{\"type\":\"\(escapeJSON(type))\",\"message\":\"\(escapeJSON(message))\"}}"
+        let body = "{\"type\":\"error\",\"error\":{\"type\":\"\(Self.escapeJSON(type))\",\"message\":\"\(Self.escapeJSON(message))\"}}"
         return .text(status: status, body: body)
     }
 
@@ -1138,29 +884,42 @@ public actor FreebuffService {
         parameters: [String: Any] = [:],
         requestBodyBytes: Int64 = 0
     ) async throws -> AsyncThrowingStream<Data, Error> {
-        do {
-            return try await rotateChatStream(
-                messages: messages,
-                model: model,
-                parameters: parameters,
-                requestBodyBytes: requestBodyBytes
-            )
-        } catch let error as ServiceError {
-            // 指定模型在所有账号上的用量耗尽（全部账号因 429 进入冷却）：自动
-            // 降级到保底模型（DeepSeek V4 Flash 07/31）再轮询一轮，保障任务
-            // 持续可用，而不是直接失败。
-            guard Self.isQuotaExhausted(error),
-                  model != ModelCatalog.fallbackModelID,
-                  ModelCatalog.local.contains(where: { $0.id == ModelCatalog.fallbackModelID })
-            else { throw error }
-            Self.appendDiagnosticLog("model \(model) quota exhausted on all accounts, degrading to \(ModelCatalog.fallbackModelID)")
-            return try await rotateChatStream(
-                messages: messages,
-                model: ModelCatalog.fallbackModelID,
-                parameters: parameters,
-                requestBodyBytes: requestBodyBytes
-            )
+        // 降级链（premium → flash → mimo）：指定模型在所有账号上用量耗尽时，
+        // 沿链自动降级再轮询一轮，tried 集合保证每模型最多试一次、不打转。
+        // IP 级限流与账号永久不可用由 isQuotaExhausted 事先排除，不会进入降级。
+        var tried: Set<String> = []
+        var current = model
+        while true {
+            do {
+                return try await rotateChatStream(
+                    messages: messages,
+                    model: current,
+                    parameters: parameters,
+                    requestBodyBytes: requestBodyBytes
+                )
+            } catch let error as ServiceError {
+                tried.insert(current)
+                guard Self.isQuotaExhausted(error),
+                      let next = Self.degradeTarget(from: current, tried: tried),
+                      ModelCatalog.local.contains(where: { $0.id == next })
+                else { throw error }
+                Self.appendDiagnosticLog("model \(current) quota exhausted on all accounts, degrading to \(next)")
+                current = next
+            }
         }
+    }
+
+    /// 降级链下一跳：premium 按 [flash, mimo] 顺序走；flash/glm 等非 mimo 的
+    /// unlimited 行耗尽时直接到 mimo（与 flash 不同 lane/pool，仍可能成功，且
+    /// unmetered 建 session 不烧额度，重试成本低）。mimo 为终点；未知模型不降级。
+    static func degradeTarget(from model: String, tried: Set<String>) -> String? {
+        guard ModelCatalog.local.contains(where: { $0.id == model }) else { return nil }
+        let mimo = ModelCatalog.secondaryFallbackModelID
+        if model == mimo { return nil }
+        if ModelCatalog.local.first(where: { $0.id == model })?.group == "premium" {
+            return [ModelCatalog.fallbackModelID, mimo].first(where: { !tried.contains($0) })
+        }
+        return tried.contains(mimo) ? nil : mimo
     }
 
     /// 判断错误是否表示“指定模型在账号池上已无可用用量”：全部账号进入冷却，
@@ -1180,145 +939,7 @@ public actor FreebuffService {
         }
     }
 
-    // MARK: - 会话级粘性（单会话固定账号，避免并发请求摊到多个账号）
-
-    /// 从请求推导会话键：同一客户端会话（同模型）在各轮次共享 messages 的稳定头部
-    /// （system/developer 提示 + 首条 user 消息），以此区分会话。追加在后面的
-    /// assistant/tool 消息不参与指纹——它们随轮次增长，一旦纳入会导致跨轮 key 漂移。
-    /// 模型也纳入键：同一会话切换模型是不同上下文，不应强行锁定同一账号
-    /// （与 accountHoldsOnlyOneSessionAcrossModelSwitches 的语义一致）。
-    private func conversationKey(for messages: [[String: Any]], model: String) -> String? {
-        var lead: [[String: Any]]
-        if let first = messages.first,
-           ["system", "developer"].contains(first["role"] as? String ?? "") {
-            let firstUser = messages.dropFirst().first { ($0["role"] as? String) == "user" }
-            lead = firstUser.map { [first, $0] } ?? [first]
-        } else {
-            lead = Array(messages.prefix(1))
-        }
-        guard !lead.isEmpty else { return nil }
-        var seed = model + "\n"
-        for message in lead {
-            seed += (message["role"] as? String ?? "?") + "|"
-            seed += contentText(message["content"])
-            seed += "\n"
-        }
-        if seed.count > 2048 { seed = String(seed.prefix(2048)) }
-        guard !seed.isEmpty else { return nil }
-        return Self.fingerprint64(seed)
-    }
-
-    private static func fingerprint64(_ value: String) -> String {
-        var h1: UInt32 = 0x811c_9dc5
-        var h2: UInt32 = 0x0100_0193
-        for byte in value.utf8 {
-            h1 = (h1 ^ UInt32(byte)) &* 0x0100_0193
-            h2 = (h2 ^ UInt32(byte)) &* 0x85eb_ca6b
-        }
-        return String(format: "conv-%08x%08x", h1, h2)
-    }
-
-    private func pruneConversationPins(now: Date) {
-        conversationPins = conversationPins.filter {
-            now.timeIntervalSince($0.value.pinnedAt) < Self.conversationPinTTL
-        }
-        // 顺带回收不再被占用/等待的会话闸，避免字典无限增长。
-        conversationGates = conversationGates.filter { !$0.value.isEmpty }
-    }
-
-    /// 解析会话当前锁定的账号：TTL 内、仍在账号池、未被上游判为永久不可用才有效。
-    private func pinnedToken(for key: String, now: Date) -> String? {
-        pruneConversationPins(now: now)
-        guard let pin = conversationPins[key] else { return nil }
-        let valid = now.timeIntervalSince(pin.pinnedAt) < Self.conversationPinTTL
-            && accountPool.allTokens.contains(pin.token)
-            && !accountPool.isDisabled(token: pin.token)
-        if !valid { conversationPins.removeValue(forKey: key) }
-        return valid ? pin.token : nil
-    }
-
-    private func pinConversation(key: String, to token: String, now: Date) {
-        conversationPins[key] = ConversationPin(token: token, pinnedAt: now)
-    }
-
-    /// 单一模型的账号轮询主循环：按 LRU 顺序尝试候选账号，可轮换的失败
-    /// （401/403/429）冷却当前账号后换下一个，直到成功或候选用尽。
-    ///
-    /// 会话级**严格全程串行**外层：同一会话（conversationKey 相同）的请求，
-    /// 从进入本方法（选号 + 建/复用 session）一直串行到响应流被完整消费
-    /// （SSE 输出结束 / 非流式响应收集完毕）才释放闸——后到者整段排队等待，
-    /// 期间绝不各自 round-robin 到不同账号、同时占用多个账号的 session。
-    /// 排队超过 `conversationGateTimeout` 秒（默认 60s）则放弃串行、按普通轮换
-    /// 处理（不持有闸、返回的流也不参与闸的释放），防止卡死的上游响应流把整个
-    /// 会话的后续请求拖死。不同会话互不阻塞；key 为 nil（无法识别会话）的
-    /// 一次性请求不加闸，直接运行。
-    private func rotateChatStream(
-        messages: [[String: Any]],
-        model: String,
-        parameters: [String: Any],
-        requestBodyBytes: Int64
-    ) async throws -> AsyncThrowingStream<Data, Error> {
-        let convoKey = conversationKey(for: messages, model: model)
-        guard let key = convoKey else {
-            return try await performRotation(
-                messages: messages,
-                model: model,
-                parameters: parameters,
-                requestBodyBytes: requestBodyBytes,
-                convoKey: nil
-            )
-        }
-        let gate = conversationGates[key] ?? {
-            let gate = ConversationGate()
-            conversationGates[key] = gate
-            return gate
-        }()
-        // 先 acquire 再进入 performRotation：同一会话的后继请求在此排队，
-        // 直到前一个请求的响应流被完整消费。排队超时则放弃串行，降级为
-        // 普通轮换——此时不持有闸，后续不能 release。
-        let acquired = await gate.acquire(timeout: conversationGateTimeout)
-        guard acquired else {
-            Self.appendDiagnosticLog("conversation gate wait timed out after \(Int(conversationGateTimeout))s, proceeding without serialization (key \(key))")
-            return try await performRotation(
-                messages: messages,
-                model: model,
-                parameters: parameters,
-                requestBodyBytes: requestBodyBytes,
-                convoKey: key
-            )
-        }
-        do {
-            let stream = try await performRotation(
-                messages: messages,
-                model: model,
-                parameters: parameters,
-                requestBodyBytes: requestBodyBytes,
-                convoKey: key
-            )
-            // 闸随响应流持有：流被完整消费（或失败终止）后才 release，实现
-            // “同会话从收到请求到产完响应全程串行”。流的消费方（本地 HTTP
-            // 服务器的 send 循环 / 非流式 collectAssistant）走完后这里释放闸。
-            let gated = AsyncThrowingStream<Data, Error> { continuation in
-                Task {
-                    defer { gate.release() }
-                    do {
-                        for try await chunk in stream {
-                            continuation.yield(chunk)
-                        }
-                        continuation.finish()
-                    } catch {
-                        continuation.finish(throwing: error)
-                    }
-                }
-            }
-            return gated
-        } catch {
-            gate.release()
-            throw error
-        }
-    }
-
-    private func performRotation(
+    func performRotation(
         messages: [[String: Any]],
         model: String,
         parameters: [String: Any],
@@ -1509,16 +1130,17 @@ public actor FreebuffService {
                 let detail = await Self.upstreamErrorDetail(upstreamResponse.0)
                 // 失败响应非流，可安全读取用于健康观察（如 429/403 的 status 字段）。
                 observeAccount(token: token, status: upstreamResponse.1, data: Data(detail.utf8))
-                // 会话/模型档位级拒绝（与账号健康、出口 IP 均无关；轮换或冷却只会
-                // 把整个账号池烧进冷却并放大风控特征）：
-                // - free_mode_invalid_agent_model：free 模式不支持的模型/agent 组合；
-                // - free_mode_legacy_luna_agent：“This conversation uses a retired Luna
-                //   agent… start a new conversation”——退役 agent 绑定在旧会话上，
-                //   任何账号按原样重试都必然持续 403（08-30 每 5 秒级重试风暴的根因）。
-                // 处理：丢弃并删除该账号的旧会话实例，直接返回终端错误让客户端
-                // 开新会话/换模型，绝不轮换、不冷却、不降级重试。
-                if Self.isConversationLevelRejection(detail) {
-                    Self.appendDiagnosticLog("conversation-level rejection HTTP \(upstreamResponse.1) from \(AccountPool.maskedID(for: token)), aborting without cooldown: \(detail.prefix(200))")
+                // 会话/请求形状级拒绝（与账号健康、出口 IP 均无关；轮换或冷却只会
+                // 把整个账号池烧进冷却并放大风控特征）。分两档处理：
+                // - agent 绑定型（invalid_agent_model / legacy / retired）：退役 agent
+                //   绑定在旧会话上，任何账号按原样重试都必然持续 403（08-30 每 5 秒级
+                //   重试风暴的根因）。丢弃并删除该账号的旧会话实例，让下一次请求
+                //   建新会话；绝不轮换、不冷却、不降级重试。
+                // - 请求形状型（cli_required / invalid_hierarchy / update_required /
+                //   out of credits）：会话本身没坏，删 session 反而多烧一次建会话
+                //   额度。只 fail-fast 返回，不删 session、不冷却、不切号。
+                if Self.isAgentBindingFailure(detail) {
+                    Self.appendDiagnosticLog("agent-binding rejection HTTP \(upstreamResponse.1) from \(AccountPool.maskedID(for: token)), dropping session without cooldown: \(detail.prefix(200))")
                     sessions.removeValue(forKey: token)
                     _ = try? await upstream.request(
                         path: "/api/v1/freebuff/session",
@@ -1526,6 +1148,10 @@ public actor FreebuffService {
                         token: token,
                         headers: ["x-freebuff-instance-id": session.instanceID]
                     )
+                    throw ServiceError.unsupportedModelCombo(detail)
+                }
+                if Self.isClientShapeRejection(detail) {
+                    Self.appendDiagnosticLog("client-shape rejection HTTP \(upstreamResponse.1) from \(AccountPool.maskedID(for: token)), fail-fast without cooldown or session drop: \(detail.prefix(200))")
                     throw ServiceError.unsupportedModelCombo(detail)
                 }
                 // 僵死会话网关：缓存 instance 已失效 → 删旧实例、重建同模型会话重试。
@@ -1565,40 +1191,94 @@ public actor FreebuffService {
                 forceCreateSession = true
                 continue
             }
-            return buildChatOutputStream(firstLine: firstLine!, peeker: peeker, context: context)
+            return buildChatOutputStream(
+                firstLine: firstLine!,
+                peeker: peeker,
+                context: context,
+                maxOutputCharacters: Self.localOutputBudget(parameters: parameters)
+            )
         }
         // 循环固定两轮（首试 + 一次重建重试），理论上不可达；防御性抛错。
         throw ServiceError.upstreamStatus(502, "chat retries exhausted")
     }
 
+    /// 无 tools 时客户端设置的输出上限（max_tokens / max_completion_tokens）
+    /// 不会转发给上游（见 makeUpstreamBody 的风控注释：官方客户端 99.2% 无 tools
+    /// 时不带采样参数，携带会被记为第三方 lead）。这里把 token 上限按
+    /// “1 token ≈ 4 字符”的近似换算成字符预算，在输出流层本地硬截断，让客户
+    /// 端设置的输出上限仍然生效（语义近似，非上游精确 token 数）。
+    nonisolated static func localOutputBudget(parameters: [String: Any]) -> Int? {
+        let hasTools = (parameters["tools"] as? [[String: Any]])?.isEmpty == false
+        guard !hasTools else { return nil }
+        let requestedTokens = (parameters["max_tokens"] as? Int)
+            ?? (parameters["max_completion_tokens"] as? Int)
+        guard let requestedTokens, requestedTokens > 0 else { return nil }
+        return min(requestedTokens * 4, 1_000_000)
+    }
+
     /// 把已探测过首行的 SSE 字节流包装为客户端输出流（解码 + [DONE] + run 收尾）。
+    /// `maxOutputCharacters` 非空时逐条截断文本增量：预算耗尽即停止继续读上游，
+    /// 补发一条 finish_reason=length 的终态 chunk 再收尾（客户端据此知道输出被
+    /// 截断而非模型自然停笔）。工具调用增量不受影响——有 tools 时不会设置预算。
     private func buildChatOutputStream(
         firstLine: String,
         peeker: LinePeeker,
-        context: ChatContext
+        context: ChatContext,
+        maxOutputCharacters: Int? = nil
     ) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream<Data, Error> { (continuation: AsyncThrowingStream<Data, Error>.Continuation) in
             Task {
                 var decoder = SSEDecoder()
+                var remaining = maxOutputCharacters ?? Int.max
+                let capActive = maxOutputCharacters != nil
+                var truncated = false
+                func relay(_ payload: Substring) {
+                    guard capActive, !truncated else {
+                        continuation.yield(Data("data: \(payload)\n\n".utf8))
+                        return
+                    }
+                    guard let data = payload.data(using: .utf8),
+                          var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          var choices = object["choices"] as? [[String: Any]], !choices.isEmpty,
+                          var delta = choices[0]["delta"] as? [String: Any],
+                          let content = delta["content"] as? String, !content.isEmpty
+                    else {
+                        continuation.yield(Data("data: \(payload)\n\n".utf8))
+                        return
+                    }
+                    if content.count <= remaining {
+                        remaining -= content.count
+                        continuation.yield(Data("data: \(payload)\n\n".utf8))
+                        return
+                    }
+                    delta["content"] = String(content.prefix(remaining))
+                    choices[0]["delta"] = delta
+                    object["choices"] = choices
+                    remaining = 0
+                    truncated = true
+                    if let cappedData = try? JSONSerialization.data(withJSONObject: object) {
+                        continuation.yield(Data("data: \(String(decoding: cappedData, as: UTF8.self))\n\n".utf8))
+                    }
+                    let finish: [String: Any] = ["choices": [["index": 0, "delta": [String: Any](), "finish_reason": "length"]]]
+                    if let finishData = try? JSONSerialization.data(withJSONObject: finish) {
+                        continuation.yield(Data("data: \(String(decoding: finishData, as: UTF8.self))\n\n".utf8))
+                    }
+                }
+                func drainEvents(_ events: [ServerSentEvent]) {
+                    for event in events where !event.data.isEmpty {
+                        for payload in event.data.split(separator: "\n", omittingEmptySubsequences: true) {
+                            relay(payload)
+                            if truncated { return }
+                        }
+                    }
+                }
                 do {
-                    let firstEvents = try decoder.append(Data((firstLine + "\n").utf8))
-                    for event in firstEvents where !event.data.isEmpty {
-                        for payload in event.data.split(separator: "\n", omittingEmptySubsequences: true) {
-                            continuation.yield(Data("data: \(payload)\n\n".utf8))
-                        }
+                    drainEvents(try decoder.append(Data((firstLine + "\n").utf8)))
+                    while !truncated, let line = try await peeker.iterator.next() {
+                        drainEvents(try decoder.append(Data((line + "\n").utf8)))
                     }
-                    while let line = try await peeker.iterator.next() {
-                        let events = try decoder.append(Data((line + "\n").utf8))
-                        for event in events where !event.data.isEmpty {
-                            for payload in event.data.split(separator: "\n", omittingEmptySubsequences: true) {
-                                continuation.yield(Data("data: \(payload)\n\n".utf8))
-                            }
-                        }
-                    }
-                    for event in decoder.finish() where !event.data.isEmpty {
-                        for payload in event.data.split(separator: "\n", omittingEmptySubsequences: true) {
-                            continuation.yield(Data("data: \(payload)\n\n".utf8))
-                        }
+                    if !truncated {
+                        drainEvents(decoder.finish())
                     }
                     continuation.yield(Data("data: [DONE]\n\n".utf8))
                     continuation.finish()
@@ -1693,14 +1373,36 @@ public actor FreebuffService {
         return detail.range(of: #""?(ip_capped|country_blocked)"?"#, options: .regularExpression) != nil
     }
 
-    /// 错误是否绑定到“会话/模型档位”本身（与账号健康、出口 IP 均无关）。
+    /// 错误是否绑定到“请求形状/会话/模型档位”本身（与账号健康、出口 IP 均无关）。
     /// 此类失败换账号重试必然同样失败，轮换只会反复烧冷却、放大风控特征；
     /// 正确响应是终止旧会话并让客户端开新会话/换模型。
-    static func isConversationLevelRejection (_ detail: String) -> Bool {
+    /// 覆盖范围（状态码+错误码由调用方透传原文）：
+    /// - free_mode_invalid_agent_model / free_mode_legacy* / retired：退役 agent 或
+    ///   free 不支持的模型/agent 组合；
+    /// - free_mode_cli_required：Buffy marker 缺失/错位（与 Node 版 isClientShapeError 同源）；
+    /// - free_mode_invalid_agent_hierarchy：子 run 父链不对；
+    /// - freebuff_update_required / 426：客户端指纹/版本被判过期；
+    /// - out of credits / 402：请求走了计量路径，换号同样计费。
+    /// agent 绑定型失败：退役 agent 或 free 不支持的模型/agent 组合。
+    /// 旧会话绑定在错误的 agent 上，任何账号按原样重试都必然持续失败，
+    /// 必须丢弃该账号的旧会话实例，下一次请求才能建新会话。
+    static func isAgentBindingFailure(_ detail: String) -> Bool {
         detail.contains("free_mode_legacy_luna_agent")
             || detail.contains("free_mode_legacy")
             || detail.contains("retired")
             || detail.contains("free_mode_invalid_agent_model")
+    }
+
+    /// 请求形状型失败（与账号健康、出口 IP、会话本身均无关）：换号重试必然
+    /// 同样失败，轮换只会把全池烧进冷却。fail-fast 直接返回，不冷却、不切号，
+    /// 也不删 session（会话本身没坏，删了反而多烧一次建 session 额度）。
+    /// 与 Node 版 isClientShapeError 同源。
+    static func isClientShapeRejection(_ detail: String) -> Bool {
+        detail.contains("free_mode_cli_required")
+            || detail.contains("free_mode_invalid_agent_hierarchy")
+            || detail.contains("freebuff_update_required")
+            || detail.contains("out_of_credits")
+            || detail.contains("out of credits")
     }
 
     /// 追加一行诊断日志到 `~/Library/Logs/freebuff2api.log`。
@@ -1731,10 +1433,6 @@ public actor FreebuffService {
               let value = Int(text[r])
         else { return nil }
         return value
-    }
-
-    private func collectAssistantText(from stream: AsyncThrowingStream<Data, Error>) async throws -> String {
-        try await collectAssistant(from: stream).text
     }
 
     private func collectAssistant(from stream: AsyncThrowingStream<Data, Error>) async throws -> CollectedAssistant {
@@ -1771,96 +1469,32 @@ public actor FreebuffService {
         }
     }
 
-    // MARK: - 正常客户端行为层（对齐 workers v1.8.8.1，逆向官方 CLI 源码）
+    // MARK: - 正常客户端行为层状态（方法见 ClientBehavior.swift）
     //
-    //   - 稳定指纹：每个本地账号一个永不变化的 fingerprintId（enhanced- 前缀，
-    //     官方用硬件序列号/MAC/机器ID 哈希；本地服务用 token 派生稳定哈希即可，
-    //     关键是“同一账号永远同一指纹”——指纹漂移是典型的自动化特征）；
-    //   - 广告链：官方免费推理靠广告支撑，每次会话前 POST /ads 拉取 +
-    //     POST /ads/impression 上报曝光，失败静默；
-    //   - usage 触碰：官方客户端启动会查 /api/v1/usage，补上让调用面更完整。
+    // 稳定指纹 / 广告链 / usage 触碰的行为方法已拆到 ClientBehavior.swift；
+    // 这里只保留节流缓存与账号级状态这些存储属性（扩展不能声明存储属性）。
 
     /// 行为层节流窗口：30 分钟内每账号每类动作最多触发一次。
-    private var behaviorCache: [String: Date] = [:]
-    private static let behaviorCacheTTL: TimeInterval = 30 * 60
+    var behaviorCache: [String: Date] = [:]
+    static let behaviorCacheTTL: TimeInterval = 30 * 60
 
-    /// 官方广告/usage 接口使用的 CLI User-Agent（对齐 workers）。
-    private static let cliUserAgent = "Freebuff-CLI/0.0.138"
+    /// 官方广告/usage 接口使用的 CLI User-Agent（对齐 workers；随官方 CLI 发版更新，
+    /// 指纹/版本过期会被识别为旧客户端 → 426 freebuff_update_required）。
+    static let cliUserAgent = "Freebuff-CLI/0.0.166"
 
-    /// 稳定指纹：token 派生，同一账号永远一致（FNV-1a 双种子 + hex，
-    /// enhanced- 前缀，与 workers 的 `stableFingerprint` 算法逐位一致）。
-    nonisolated static func stableFingerprint(_ token: String) -> String {
-        var h1: UInt32 = 0x811c_9dc5
-        var h2: UInt32 = 0x0100_0193
-        let seed = "freebuff-fp-v2:" + token
-        for byte in seed.utf8 {
-            h1 = (h1 ^ UInt32(byte)) &* 0x0100_0193
-            h2 = (h2 ^ UInt32(byte)) &* 0x85eb_ca6b
-        }
-        return String(format: "enhanced-%08x%08x", h1, h2)
-    }
-
-    private func behaviorDue(_ key: String, now: Date = Date()) -> Bool {
-        if let last = behaviorCache[key], now.timeIntervalSince(last) < Self.behaviorCacheTTL {
-            return false
-        }
-        behaviorCache[key] = now
-        return true
-    }
-
-    /// 广告链 + usage 触碰（30 分钟节流，失败静默——绝不因行为层失败影响业务请求）。
-    private func runNormalClientBehavior(token: String) async {
-        let fingerprint = Self.stableFingerprint(token)
-        if behaviorDue("ads:" + token) {
-            do {
-                let adBody = try JSONSerialization.data(withJSONObject: [
-                    "provider": "gravity",
-                    "sessionId": UUID().uuidString,
-                    "surface": "waiting_room",
-                    "device": ["os": "macos", "timezone": "Asia/Shanghai", "locale": "zh-CN"],
-                    "userAgent": Self.cliUserAgent,
-                ])
-                let ad = try await upstream.request(
-                    path: "/api/v1/ads",
-                    method: "POST",
-                    token: token,
-                    body: adBody,
-                    headers: ["User-Agent": Self.cliUserAgent]
-                )
-                if ad.statusCode == 200,
-                   let object = try? jsonObject(ad.data),
-                   let ads = object["ads"] as? [[String: Any]],
-                   let impUrl = ads.first?["impUrl"] as? String {
-                    let impressionBody = try JSONSerialization.data(withJSONObject: ["impUrl": impUrl, "mode": "free"])
-                    _ = try? await upstream.request(
-                        path: "/api/v1/ads/impression",
-                        method: "POST",
-                        token: token,
-                        body: impressionBody,
-                        headers: ["User-Agent": Self.cliUserAgent]
-                    )
-                }
-            } catch {}
-        }
-        if behaviorDue("usage:" + token) {
-            do {
-                let usageBody = try JSONSerialization.data(withJSONObject: ["fingerprintId": fingerprint])
-                let resp = try await upstream.request(
-                    path: "/api/v1/usage",
-                    method: "POST",
-                    token: token,
-                    body: usageBody
-                )
-                // 接住响应（成功或 4xx）：解析 premium 额度并按账号存储。
-                // 失败静默——绝不因行为层失败影响业务请求。
-                if let object = try? jsonObject(resp.data) {
-                    recordPremiumQuota(token: token, status: resp.statusCode, object: object)
-                } else if resp.statusCode != 200 {
-                    recordPremiumQuota(token: token, status: resp.statusCode, object: ["_raw": String(data: resp.data, encoding: .utf8) ?? ""])
-                }
-            } catch {}
-        }
-    }
+    /// 稳定指纹：主机级稳定，同机跨账号一致（FNV-1a 双种子 + hex，
+    /// enhanced- 前缀，与 workers 的 `hostStableFingerprint` 算法逐位一致）。
+    /// 开源依据 cli/src/utils/fingerprint.ts：官方用 machineId+MAC 做确定性
+    /// enhanced- 指纹；按 token 派生会让同机 N 账号呈现 N 台设备（农场形状），
+    /// 主机级才是“一台机器多账号”的诚实形状。可经 FREEBUFF_FINGERPRINT_SEED 固定。
+    static let hostFingerprintSeed: String = {
+        let env = ProcessInfo.processInfo.environment
+        let raw = env["FREEBUFF_FINGERPRINT_SEED"] ?? env["FREEBUFF_API_KEY"] ?? env["HOSTNAME"] ?? "freebuff-host"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "freebuff-host" : trimmed
+    }();
+    /// 每个 token 一个稳定的广告 sessionId（官方用 chatSessionId，非每次随机）。
+    var adSessionIDs: [String: String] = [:]
 
     // MARK: - Premium 额度（/api/v1/usage 响应按账号捕获）
 
@@ -1895,7 +1529,7 @@ public actor FreebuffService {
     /// 最近一次捕获的 premium 额度（按 token 索引）。
     private var premiumQuotas: [String: PremiumQuota] = [:]
 
-    private func recordPremiumQuota(token: String, status: Int, object: [String: Any]) {
+    func recordPremiumQuota(token: String, status: Int, object: [String: Any]) {
         let parsed = Self.parsePremiumQuota(object)
         let raw: String?
         if parsed.remaining == nil && parsed.used == nil && parsed.limit == nil {
@@ -1918,6 +1552,33 @@ public actor FreebuffService {
     /// 最近一次捕获的 premium 额度快照（按配置的 token 顺序）。
     public func premiumQuotaSnapshot() -> [PremiumQuota] {
         accountPool.allTokens.compactMap { premiumQuotas[$0] }
+    }
+
+    /// 按号主动刷新 premium 额度：逐号 POST /api/v1/usage（只读查询，
+    /// 不创建 session、不消耗额度），结果记入 premiumQuotas 并返回快照。
+    /// 上游客户端自带串行+0.3s 错峰，N 个号约 N×0.5s；失败的号静默跳过
+    /// （保留旧快照），调用方看 snapshot 缺失即知该号本次未刷新。
+    public func refreshPremiumQuotas() async -> [PremiumQuota] {
+        let fingerprint = Self.hostStableFingerprint()
+        for token in accountPool.allTokens {
+            do {
+                let usageBody = try JSONSerialization.data(withJSONObject: ["fingerprintId": fingerprint])
+                let resp = try await upstream.request(
+                    path: "/api/v1/usage",
+                    method: "POST",
+                    token: token,
+                    body: usageBody
+                )
+                if let object = try? jsonObject(resp.data) {
+                    recordPremiumQuota(token: token, status: resp.statusCode, object: object)
+                } else if resp.statusCode != 200 {
+                    recordPremiumQuota(token: token, status: resp.statusCode, object: ["_raw": String(data: resp.data, encoding: .utf8) ?? ""])
+                }
+            } catch {
+                continue
+            }
+        }
+        return premiumQuotaSnapshot()
     }
 
     // MARK: - Session 网关恢复（对齐 workers SESSION_GATE_RECOVERY）
@@ -2232,9 +1893,22 @@ public actor FreebuffService {
         for (key, value) in parameters where allowedKeys.contains(key) {
             body[key] = value
         }
-        // reasoning_effort 按官方模型 efforts 表 clamp-down（不拒绝、不换模型）。
+        // 风控：foreign-client-signals.ts 的 sampling_params 信号——官方客户端 99.2%
+        // 请求不带 temperature/top_p/max_tokens，无 tools 时携带会被记为第三方 lead。
+        let hasTools = (body["tools"] as? [[String: Any]])?.isEmpty == false
+        if !hasTools {
+            body.removeValue(forKey: "temperature")
+            body.removeValue(forKey: "top_p")
+            body.removeValue(forKey: "max_tokens")
+            body.removeValue(forKey: "max_completion_tokens")
+        }
+        // reasoning_effort 按官方模型 efforts 表 clamp-down（不拒绝、不换模型）；
+        // 请求未带时按全局默认档注入（ladder 无此档则留空跟随上游）。
         if let effort = body["reasoning_effort"] as? String {
             body["reasoning_effort"] = Self.clampReasoningEffort(effort, for: model)
+        } else if body["reasoning_effort"] == nil,
+                  let injected = Self.defaultReasoningEffortForModel(model, default: defaultReasoningEffort) {
+            body["reasoning_effort"] = injected
         }
         body["model"] = model
         body["messages"] = normalizeMessages(messages)
@@ -2258,8 +1932,9 @@ public actor FreebuffService {
             "freebuff_instance_id": session.instanceID,
             "trace_session_id": UUID().uuidString,
             "run_id": runID,
-            // 官方 SDK：client_id = clientSessionId（会话级稳定标识），不是随机数。
-            "client_id": Self.stableFingerprint(runID),
+            // 官方 SDK：client_id = clientSessionId（会话级稳定标识），不是随机数，
+            // 更不是每个 run 一个。旧代码按 runID 派生形同多端抢占，现按 instanceID。
+            "client_id": Self.clientIdForSession(instanceID: session.instanceID),
             "cost_mode": "free",
         ]
 
@@ -2314,7 +1989,7 @@ public actor FreebuffService {
         return Date().addingTimeInterval(50 * 60)
     }
 
-    private func jsonObject(_ data: Data) throws -> [String: Any] {
+    func jsonObject(_ data: Data) throws -> [String: Any] {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ServiceError.invalidJSON
         }
@@ -2341,8 +2016,37 @@ public actor FreebuffService {
         return .data(status: 200, body: data)
     }
 
-    private func escapeJSON(_ value: String) -> String {
-        value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    /// JSON 字符串转义：除 `\` 与 `"` 外，换行/制表/控制字符必须转义——错误
+    /// 响应会嵌入上游原文（可能含任意字节），不转义会产出非法 JSON 让客户端
+    /// 解析崩溃。
+    nonisolated static func escapeJSON(_ value: String) -> String {
+        var result = ""
+        result.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\": result += "\\\\"
+            case "\"": result += "\\\""
+            case "\n": result += "\\n"
+            case "\r": result += "\\r"
+            case "\t": result += "\\t"
+            case "\u{08}": result += "\\b"
+            case "\u{0C}": result += "\\f"
+            default:
+                if scalar.value < 0x20 {
+                    result += String(format: "\\u%04x", scalar.value)
+                } else {
+                    result.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return result
+    }
+
+    /// 客户端可见错误消息统一截断，避免上游原文撑爆响应体。
+    nonisolated static func clientMessage(for error: Error, limit: Int = 300) -> String {
+        let text = error.localizedDescription
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + "…"
     }
 }
 

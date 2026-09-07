@@ -71,9 +71,15 @@ public enum ModelCatalog {
     public static let defaultModelID = "deepseek/deepseek-v4-flash"
 
     /// 指定模型在所有账号上的用量耗尽（429 配额限流）时，自动降级到的兜底模型。
-    /// 统一选 unlimited 档 DeepSeek V4 Flash 07/31：全时段可用、unlimited 配额
-    /// 最宽松，内置目录中始终可用，且与默认模型一致。
+    /// 统一选 unlimited 档 DeepSeek V4 Flash 07/31：unlimited 配额最宽松，
+    /// 内置目录中始终可用，且与默认模型一致。Flash 也耗尽时继续降到
+    /// secondaryFallbackModelID（见降级链）。
     public static let fallbackModelID = "deepseek/deepseek-v4-flash"
+
+    /// 二级保底：Flash 耗尽后最终降到的模型。选 MiMo 2.5（full+limited 通用
+    /// 默认行，与 Flash 不同 lane/pool，Flash 限流时仍可能成功；unmetered 行
+    /// 建 session 不消耗额度，重试成本低）。MiMo 为降级终点，不再继续降级。
+    public static let secondaryFallbackModelID = "mimo/mimo-v2.5"
 
     /// 官方暂停/不可用模型（机制对齐 workers PAUSED_MODELS）：出现在此名单的
     /// 模型不进入 /v1/models，请求时显式返回 unsupported_model。
@@ -215,20 +221,3 @@ public struct ServerSnapshot: Sendable {
     }
 }
 
-public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
-    public enum Role: String, Codable, Sendable {
-        case system
-        case user
-        case assistant
-    }
-
-    public let id: UUID
-    public let role: Role
-    public var content: String
-
-    public init(id: UUID = UUID(), role: Role, content: String) {
-        self.id = id
-        self.role = role
-        self.content = content
-    }
-}

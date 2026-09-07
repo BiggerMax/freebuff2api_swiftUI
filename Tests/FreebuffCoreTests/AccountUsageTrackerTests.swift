@@ -78,6 +78,26 @@ struct AccountUsageTrackerTests {
     }
 
     @Test
+    func throttledPersistenceFlushesOnDemand() async {
+        let defaults = makeDefaults()
+        defer { defaults.removePersistentDomain() }
+        let tracker = AccountUsageTracker(defaults: defaults)
+        // 大量小 chunk：未达落盘阈值前只在内存累计（snapshot 仍即时可见）。
+        for _ in 0..<100 {
+            await tracker.recordBytesOut(token: "token-alpha-0001", bytes: 10)
+        }
+        #expect(await tracker.snapshot()[AccountUsageTracker.storageKey(for: "token-alpha-0001")]?.bytesOut == 1000)
+
+        // 未 flush 时新实例读不到未落盘字节。
+        let beforeFlush = AccountUsageTracker(defaults: defaults)
+        #expect(await beforeFlush.snapshot().isEmpty)
+
+        await tracker.flush()
+        let afterFlush = AccountUsageTracker(defaults: defaults)
+        #expect(await afterFlush.snapshot()[AccountUsageTracker.storageKey(for: "token-alpha-0001")]?.bytesOut == 1000)
+    }
+
+    @Test
     func storageKeyIsStableHashWithoutRawToken() {
         let first = AccountUsageTracker.storageKey(for: "token-alpha-0001")
         let second = AccountUsageTracker.storageKey(for: "token-alpha-0001")

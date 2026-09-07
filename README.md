@@ -142,6 +142,8 @@ curl http://127.0.0.1:8877/v1/messages \\
   -d '{"model":"mimo/mimo-v2.5","max_tokens":512,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
+> **采样参数行为**：携带 `tools` 的请求会把 `temperature` / `top_p` / `max_tokens` 等参数原样转发给上游；**未携带 tools** 的请求不会把这些采样参数转发给上游（官方客户端无 tools 时几乎从不携带，透传会被风控记为第三方客户端特征）。未携带 tools 时 `max_tokens` / `max_output_tokens` 仍会生效——桥接层按“1 token ≈ 4 字符”在本地近似硬截断输出，流式响应在截断处补发 `finish_reason: "length"` 后以 `[DONE]` 收尾，非流式响应直接返回截断文本（字符近似，非上游精确 token 计数）。
+
 > 当前服务只监听 `127.0.0.1`，适用于同一台 Mac 上的客户端。不要直接把端口转发到公网；如果需要局域网访问，应先增加鉴权、TLS 和访问控制。
 
 ## 公网访问（cloudflared 隧道）
@@ -186,6 +188,7 @@ curl http://127.0.0.1:8877/v1/messages \\
 ### 安全设计
 
 - 公网模式强制要求强 API Key（≥16 位且非默认），否则拒绝开启；
+- 公网模式下**每个请求**都必须携带有效 API Key（`Authorization: Bearer <key>` 或 `x-api-key`），否则返回 `401`（本地回环流量免鉴权）；
 - 按客户端 IP 限流（默认 120 次/分），超出返回 `429`；
 - 公网入口由 cloudflared 提供 TLS，本地仍只监听回环地址；
 - 隧道默认关闭、不随应用自启，关闭即终止子进程；

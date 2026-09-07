@@ -59,6 +59,10 @@ public actor TunnelUsageTracker {
     private var requestCount: Int64
     private var bytesIn: Int64
     private var bytesOut: Int64
+    /// 尚未落盘的流式出站字节（节流：达到阈值或 flush 才写 UserDefaults）。
+    private var pendingPersistBytes: Int64 = 0
+    /// 流式字节记账的落盘阈值：长流不必每个 chunk 都写一次持久层。
+    private static let persistFlushThreshold: Int64 = 64 * 1024
 
     public init(
         defaults: TunnelUsageDefaults = TunnelUsageDefaults(),
@@ -100,7 +104,18 @@ public actor TunnelUsageTracker {
     public func recordResponse(bytesOut: Int64) {
         rotateIfNeeded()
         self.bytesOut += max(0, bytesOut)
+        pendingPersistBytes += max(0, bytesOut)
+        if pendingPersistBytes >= Self.persistFlushThreshold {
+            persist()
+            pendingPersistBytes = 0
+        }
+    }
+
+    /// 把尚未落盘的流式出站字节写入持久层（流消费结束/中断时调用）。
+    public func flush() {
+        guard pendingPersistBytes > 0 else { return }
         persist()
+        pendingPersistBytes = 0
     }
 
     public func snapshot() -> TunnelUsageSnapshot {
@@ -120,6 +135,7 @@ public actor TunnelUsageTracker {
         requestCount = 0
         bytesIn = 0
         bytesOut = 0
+        pendingPersistBytes = 0
         persist()
     }
 

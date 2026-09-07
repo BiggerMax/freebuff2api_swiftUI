@@ -6,3 +6,5 @@ xcuserdata/
 .DS_Store
 .freebuff/
 .commandcode/
+JUDGE_REPORT.md
+judge_history.json

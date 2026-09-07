@@ -85,13 +85,10 @@ struct ClientConfigWriterTests {
 
         _ = try writer.writeCodexConfig(apiKey: "codex-key", model: "openai/gpt-5.6-luna")
 
-        let configURL = dir.appendingPathComponent(".codex/config.toml")
-        #expect(FileManager.default.fileExists(atPath: configURL.path))
-        let config = try String(contentsOf: configURL, encoding: .utf8)
-        #expect(config.contains("model = \"openai/gpt-5.6-luna\""))
-        #expect(config.contains("model_provider = \"freebuff\""))
-        #expect(config.contains("[model_providers.freebuff]"))
-        #expect(config.contains("base_url = \"http://127.0.0.1:8877/v1\""))
+        // base 文件不存在时不创建（只写 overlay + auth）。
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(".codex/config.toml").path))
+        // overlay 自带顶层键 + provider（主通道断言）。
+        let config = try String(contentsOf: dir.appendingPathComponent(".codex/freebuff.config.toml"), encoding: .utf8)
         // The key is embedded in the provider (no env var required).
         #expect(config.contains("experimental_bearer_token = \"codex-key\""))
         #expect(!config.contains("env_key"))
@@ -128,16 +125,20 @@ struct ClientConfigWriterTests {
         _ = try writer.writeCodexConfig(apiKey: "k", model: "mimo/mimo-v2.5")
 
         let config = try String(contentsOf: configURL, encoding: .utf8)
-        #expect(config.contains("model = \"mimo/mimo-v2.5\""))
-        #expect(config.contains("model_provider = \"freebuff\""))
-        #expect(config.contains("[model_providers.freebuff]"))
-        // The previous provider table is kept, its selection replaced.
+        // 用户原来的顶层默认配置逐字节保留；自家无残留可清。
+        #expect(config.contains("model = \"gpt-5.5\""))
+        #expect(config.contains("model_provider = \"openai\""))
         #expect(config.contains("[model_providers.openai]"))
-        #expect(!config.contains("gpt-5.5"))
-        // Unrestricted models advertise capabilities but get no pinned effort.
-        #expect(config.contains("# 模型能力：Unlimited · streaming · reasoning_efforts=不限"))
-        #expect(!config.contains("model_reasoning_effort"))
-        #expect(FileManager.default.fileExists(atPath: configURL.path + ".freebuff-backup"))
+        #expect(!config.contains("freebuff"))
+        #expect(!config.contains("Freebuff"))
+        // overlay 另行写入（主通道，能力注释与 effort 钉选都在里面）。
+        let overlayURL = dir.appendingPathComponent(".codex/freebuff.config.toml")
+        #expect(FileManager.default.fileExists(atPath: overlayURL.path))
+        let overlay = try String(contentsOf: overlayURL, encoding: .utf8)
+        #expect(overlay.contains("# 模型能力：Unlimited · streaming · reasoning_efforts=不限"))
+        #expect(!overlay.contains("model_reasoning_effort"))
+        // base 未被改动 → 不产生备份（无损证明）。
+        #expect(!FileManager.default.fileExists(atPath: configURL.path + ".freebuff-backup"))
     }
 
     @Test
@@ -151,7 +152,7 @@ struct ClientConfigWriterTests {
             smallFastModel: "mimo/mimo-v2.5"
         )
 
-        let configURL = dir.appendingPathComponent(".codex/config.toml")
+        let configURL = dir.appendingPathComponent(".codex/freebuff.config.toml")
         let config = try String(contentsOf: configURL, encoding: .utf8)
         #expect(config.contains("model = \"z-ai/glm-5.3-flash\""))
         #expect(config.contains("model_small_fast = \"mimo/mimo-v2.5\""))
@@ -169,7 +170,8 @@ struct ClientConfigWriterTests {
         _ = try writer.writeCodexConfig(apiKey: "k", model: "openai/gpt-5.6-luna", smallFastModel: "mimo/mimo-v2.5")
         _ = try writer.writeCodexConfig(apiKey: "k", model: "openai/gpt-5.6-luna", smallFastModel: "deepseek/deepseek-v4-flash")
 
-        let configURL = dir.appendingPathComponent(".codex/config.toml")
+        // Overlay 文件整体覆盖：恰好一份，取最新值。
+        let configURL = dir.appendingPathComponent(".codex/freebuff.config.toml")
         let config = try String(contentsOf: configURL, encoding: .utf8)
         // Exactly one of each managed assignment, carrying the latest values.
         #expect(config.components(separatedBy: "model = \"").count - 1 == 1)
@@ -187,7 +189,7 @@ struct ClientConfigWriterTests {
 
         // luna restricts rungs to low/medium/high/max → pinned to second-highest.
         _ = try writer.writeCodexConfig(apiKey: "k", model: "openai/gpt-5.6-luna")
-        let configURL = dir.appendingPathComponent(".codex/config.toml")
+        let configURL = dir.appendingPathComponent(".codex/freebuff.config.toml")
         var config = try String(contentsOf: configURL, encoding: .utf8)
         #expect(config.contains("model_reasoning_effort = \"high\""))
 
@@ -238,20 +240,94 @@ struct ClientConfigWriterTests {
         _ = try writer.writeCodexConfig(apiKey: "k", model: "openai/gpt-5.6-luna")
 
         let config = try String(contentsOf: configURL, encoding: .utf8)
-        // Exactly one of each managed assignment and one marker, no duplicates.
-        #expect(config.components(separatedBy: "model = \"").count - 1 == 1)
-        #expect(config.components(separatedBy: "model_provider = \"freebuff\"").count - 1 == 1)
-        #expect(config.components(separatedBy: "# --- Freebuff 一键配置").count - 1 == 1)
-        #expect(config.contains("model = \"openai/gpt-5.6-luna\""))
-        #expect(config.contains("model_provider = \"freebuff\""))
-        #expect(config.contains("[model_providers.opencodex]"))
-        #expect(config.contains("[model_providers.freebuff]"))
+        // 旧版堆叠残留 + 旧 profile/provider 表全部清掉，自家无残留；
+        // 用户的 opencodex 表与顶层键保留。
+        #expect(!config.contains("Freebuff 一键配置"))
+        #expect(!config.contains("[profiles.freebuff]"))
+        #expect(!config.contains("[model_providers.freebuff]"))
         #expect(!config.contains("deepseek/deepseek-v4-flash"))
+        #expect(config.contains("[model_providers.opencodex]"))
+        #expect(config.contains("openai_base_url = \"http://127.0.0.1:24124/v1\""))
+        // 新配置只走 overlay 文件。
+        let overlay = try String(contentsOf: dir.appendingPathComponent(".codex/freebuff.config.toml"), encoding: .utf8)
+        #expect(overlay.contains("model = \"openai/gpt-5.6-luna\""))
+        #expect(overlay.contains("[model_providers.freebuff]"))
     }
 
     @Test
-    func defaultReasoningEffortPicksSecondHighestRung() {
-        #expect(ClientConfigWriter.defaultReasoningEffort(for: ModelCatalog.local.first { $0.id == "openai/gpt-5.6-luna" }!) == "high")
+    func baseLegacyProfileTableAndSelectorRemoved() throws {
+        // codex 0.153 拒绝 -p 叠加与 base 内 legacy profile 共存：
+        // [profiles.freebuff] 表与顶层 profile = "freebuff" 必须清掉，
+        // 用户自己的 profile 选择器（如 "cc-router"）绝不能动。
+        let (writer, dir) = try makeSandbox()
+        defer { cleanup(dir) }
+        let configURL = dir.appendingPathComponent(".codex/config.toml")
+        try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try """
+        profile = "cc-router"
+        model = "gpt-5.6-sol"
+
+        [profiles.freebuff]
+        model = "openai/gpt-5.6-luna"
+        model_provider = "freebuff"
+
+        [model_providers.cc-router]
+        name = "cc-router"
+        """.write(to: configURL, atomically: true, encoding: .utf8)
+
+        _ = try writer.writeCodexConfig(apiKey: "k", model: "mimo/mimo-v2.5")
+
+        let config = try String(contentsOf: configURL, encoding: .utf8)
+        #expect(!config.contains("[profiles.freebuff]"))
+        #expect(config.contains("profile = \"cc-router\""))
+        #expect(config.contains("model = \"gpt-5.6-sol\""))
+        #expect(config.contains("[model_providers.cc-router]"))
+
+        // 顶层 profile = "freebuff" 选择器同样被清。
+        try "profile = \"freebuff\"\nmodel = \"x\"\n".write(to: configURL, atomically: true, encoding: .utf8)
+        _ = try writer.writeCodexConfig(apiKey: "k", model: "mimo/mimo-v2.5")
+        let config2 = try String(contentsOf: configURL, encoding: .utf8)
+        #expect(!config2.contains("profile = \"freebuff\""))
+        #expect(config2.contains("model = \"x\""))
+    }
+
+    @Test
+    func writesCodexOverlayProfile() throws {        // 主通道：~/.codex/freebuff.config.toml，自带顶层键 + provider 表。
+        let (writer, dir) = try makeSandbox()
+        defer { cleanup(dir) }
+
+        _ = try writer.writeCodexConfig(apiKey: "overlay-key", model: "openai/gpt-5.6-luna", smallFastModel: "mimo/mimo-v2.5")
+
+        let overlayURL = dir.appendingPathComponent(".codex/freebuff.config.toml")
+        #expect(FileManager.default.fileExists(atPath: overlayURL.path))
+        let overlay = try String(contentsOf: overlayURL, encoding: .utf8)
+        #expect(overlay.contains("model = \"openai/gpt-5.6-luna\""))
+        #expect(overlay.contains("model_small_fast = \"mimo/mimo-v2.5\""))
+        #expect(overlay.contains("model_provider = \"freebuff\""))
+        #expect(overlay.contains("[model_providers.freebuff]"))
+        #expect(overlay.contains("experimental_bearer_token = \"overlay-key\""))
+        #expect(overlay.contains("wire_api = \"responses\""))
+        #expect(overlay.contains("model_reasoning_effort = \"high\""))
+        // base 不存在时不创建（overlay 是唯一通道）。
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(".codex/config.toml").path))
+    }
+
+    @Test
+    func overlayRewriteIsIdempotent() throws {
+        let (writer, dir) = try makeSandbox()
+        defer { cleanup(dir) }
+
+        _ = try writer.writeCodexConfig(apiKey: "k1", model: "mimo/mimo-v2.5")
+        _ = try writer.writeCodexConfig(apiKey: "k2", model: "openai/gpt-5.6-luna")
+        let overlay = try String(contentsOf: dir.appendingPathComponent(".codex/freebuff.config.toml"), encoding: .utf8)
+        #expect(overlay.components(separatedBy: "[model_providers.freebuff]").count - 1 == 1)
+        #expect(overlay.contains("experimental_bearer_token = \"k2\""))
+        #expect(!overlay.contains("k1"))
+        #expect(overlay.contains("model = \"openai/gpt-5.6-luna\""))
+    }
+
+    @Test
+    func defaultReasoningEffortPicksSecondHighestRung() {        #expect(ClientConfigWriter.defaultReasoningEffort(for: ModelCatalog.local.first { $0.id == "openai/gpt-5.6-luna" }!) == "high")
         #expect(ClientConfigWriter.defaultReasoningEffort(for: ModelCatalog.local.first { $0.id == "z-ai/glm-5.3-flash" }!) == "high")
         #expect(ClientConfigWriter.defaultReasoningEffort(for: ModelCatalog.local.first { $0.id == "deepseek/deepseek-v4-flash" }!) == "high")
         #expect(ClientConfigWriter.defaultReasoningEffort(for: ModelCatalog.local.first { $0.id == "mimo/mimo-v2.5" }!) == "")

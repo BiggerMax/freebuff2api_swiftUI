@@ -282,10 +282,15 @@ struct AccountPoolTests {
         let a1 = FreebuffService.stableFingerprint("token-alpha")
         let a2 = FreebuffService.stableFingerprint("token-alpha")
         let b = FreebuffService.stableFingerprint("token-beta")
-        // 同一 token 永远同一指纹（“同一账号永远同一指纹”是防风控的关键）。
+        // 主机级稳定：同机跨账号一致（官方 fingerprint.ts 语义；按 token 区分
+        // 会呈现多设备，是农场形状）。同一进程内永远同一指纹。
         #expect(a1 == a2)
-        // 不同 token 指纹不同。
-        #expect(a1 != b)
+        // 不同 token 同一主机指纹相同。
+        #expect(a1 == b)
+        #expect(a1 == FreebuffService.hostStableFingerprint())
+        // 会话级 client_id：同 session 稳定，不同 session 不同。
+        #expect(FreebuffService.clientIdForSession(instanceID: "sess-1") == FreebuffService.clientIdForSession(instanceID: "sess-1"))
+        #expect(FreebuffService.clientIdForSession(instanceID: "sess-1") != FreebuffService.clientIdForSession(instanceID: "sess-2"))
         // 官方 enhanced- 前缀 + 双种子 FNV-1a 的 16 位 hex。
         #expect(a1.hasPrefix("enhanced-"))
         #expect(a1.count == "enhanced-".count + 16)

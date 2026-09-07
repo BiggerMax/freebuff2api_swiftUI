@@ -57,7 +57,10 @@ struct Freebuff2APIApp: App {
             MenuBarUsageView()
                 .environment(model)
         } label: {
-            Image(systemName: model.isServerRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
+            // 菜单栏标签：当前模型名 + 实时速度（不显示图标）。
+            Text(model.menuBarStatusText)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .monospacedDigit()
         }
         .menuBarExtraStyle(.window)
     }

@@ -32,10 +32,16 @@ public struct ClientConfigWriter: Sendable {
     public var claudeSettingsPath: String { "~/.claude/settings.json" }
     public var codexConfigPath: String { "~/.codex/config.toml" }
     public var codexAuthPath: String { "~/.codex/auth.json" }
+    /// codex 0.153 的 `-p/--profile` 语义是叠加 `$CODEX_HOME/<name>.config.toml`
+    ///（见 `codex --help`），与 base 内 `[profiles.*]` 是两套并存机制。
+    /// overlay 文件自带顶层键 + provider 表，开箱即用，是主通道。
+    public var codexProfileFilename: String { "freebuff.config.toml" }
+    public var codexProfilePath: String { "~/.codex/\(codexProfileFilename)" }
     public var codexEnvVarName: String { codexEnvVar }
 
     private var claudeSettingsURL: URL { homeDirectory.appendingPathComponent(".claude/settings.json") }
     private var codexConfigURL: URL { homeDirectory.appendingPathComponent(".codex/config.toml") }
+    private var codexProfileURL: URL { homeDirectory.appendingPathComponent(".codex/\(codexProfileFilename)") }
     private var codexAuthURL: URL { homeDirectory.appendingPathComponent(".codex/auth.json") }
 
     // MARK: - Claude Code
@@ -80,60 +86,70 @@ public struct ClientConfigWriter: Sendable {
 
     // MARK: - Codex
 
-    /// The merged `~/.codex/config.toml` content. Every previous Freebuff
-    /// fragment — top-level `model` / `model_small_fast` / `model_provider` /
-    /// `model_reasoning_effort` assignments, capability comments, and the
-    /// `[model_providers.freebuff]` table — is replaced with the current values
-    /// no matter where it landed in the file (TOML tables stay open until the
-    /// next header, so a fragment appended after the last table ends up *inside*
-    /// it; those copies must be removed too or Codex fails with a duplicate-key
-    /// error). The user's own unrelated content is preserved.
-    ///
-    /// `smallFastModel` (optional) is the lightweight model Codex uses for
-    /// background tasks; it is emitted as `model_small_fast` only when set.
-    ///
-    /// The local API key is embedded directly in the provider as
-    /// `experimental_bearer_token` (same mechanism the stock Codex config uses)
-    /// rather than an `env_key`: Codex only reads `env_key` from the process
-    /// environment and does not fall back to `~/.codex/auth.json`, so relying on
-    /// it would fail with "Missing environment variable".
-    public func codexConfigContent(apiKey: String, model: String, smallFastModel: String? = nil) -> String {
-        let descriptor = ModelCatalog.local.first { $0.id == model }
+    /// 清理 base config 里的全部自家残留：marker 块、`[profiles.freebuff]`、
+    /// `[model_providers.freebuff]`、顶层 `profile = "freebuff"` 选择器。
+    /// codex 0.153 明确拒绝 `-p` 叠加与 base 内 legacy profile 共存，
+    /// 因此 base 里不再写入任何表，只做减法；用户其他内容逐字节保留。
+    public func cleanedCodexBaseConfig() -> String {
         var existing = (try? String(contentsOf: codexConfigURL, encoding: .utf8)) ?? ""
-        existing = Self.stripTopLevelAssignments(existing, keys: ["model", "model_small_fast", "model_provider", "model_reasoning_effort"])
         existing = Self.stripManagedFreebuff(existing)
+        existing = Self.stripTable(existing, named: "profiles.freebuff")
         existing = Self.stripTable(existing, named: "model_providers.freebuff")
-        existing = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+        existing = Self.stripLegacyProfileSelector(existing)
+        return existing.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-        // Top-level keys are emitted BEFORE any table header so they are never
-        // parsed into a table; the provider table goes at the very end.
-        var result = "# --- Freebuff 一键配置（freebuff2api 生成）---\n"
+    /// 移除顶层 `profile = "freebuff"` 选择器（仅该值，其他值不动；
+    /// 表内的同名键与 `[profiles.*]` 表头不受影响）。
+    static func stripLegacyProfileSelector(_ text: String) -> String {
+        var inTable = false
+        return text.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                inTable = true
+                return true
+            }
+            if inTable { return true }
+            if trimmed.hasPrefix("profile") {
+                let rest = String(trimmed.dropFirst("profile".count)).trimmingCharacters(in: .whitespaces)
+                if rest.hasPrefix("=") {
+                    let value = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    if value == "freebuff" { return false }
+                }
+            }
+            return true
+        }.joined(separator: "\n")
+    }
+
+    /// `~/.codex/freebuff.config.toml` overlay 全文（`codex -p freebuff` 主通道）：
+    /// 自带顶层键 + provider 表，不依赖 base 里的任何内容；整个文件归一键配置
+    /// 所有，重写即覆盖，无合并烦恼。
+    public func codexProfileContent(apiKey: String, model: String, smallFastModel: String? = nil) -> String {
+        let descriptor = ModelCatalog.local.first { $0.id == model }
+        var text = "# Freebuff 一键配置（freebuff2api 生成）：codex -p freebuff\n"
         if let descriptor {
-            result += "# 模型能力：\(descriptor.groupLabel) · streaming · reasoning_efforts="
-            result += descriptor.reasoningEfforts.isEmpty
+            text += "# 模型能力：\(descriptor.groupLabel) · streaming · reasoning_efforts="
+            text += descriptor.reasoningEfforts.isEmpty
                 ? "不限\n"
                 : "\(descriptor.reasoningEfforts.joined(separator: "/"))\n"
         }
-        result += "model = \"\(model)\"\n"
+        text += "model = \"\(model)\"\n"
         if let smallFastModel, !smallFastModel.isEmpty {
-            result += "model_small_fast = \"\(smallFastModel)\"\n"
+            text += "model_small_fast = \"\(smallFastModel)\"\n"
         }
-        result += "model_provider = \"freebuff\"\n"
+        text += "model_provider = \"freebuff\"\n"
         if let descriptor, !descriptor.reasoningEfforts.isEmpty {
-            result += "model_reasoning_effort = \"\(Self.defaultReasoningEffort(for: descriptor))\"\n"
+            text += "model_reasoning_effort = \"\(Self.defaultReasoningEffort(for: descriptor))\"\n"
         }
-        result += "\n"
-        if !existing.isEmpty {
-            result += existing + "\n\n"
-        }
-        result += """
-        [model_providers.freebuff]
+        text += """
+        \n[model_providers.freebuff]
         name = "Freebuff"
         base_url = "\(baseURL)"
         experimental_bearer_token = "\(apiKey)"
         wire_api = "responses"
         """
-        return result
+        return text + "\n"
     }
 
     /// A sensible default reasoning effort for a model: the second-highest
@@ -162,20 +178,30 @@ public struct ClientConfigWriter: Sendable {
         return Self.prettyJSON(root)
     }
 
-    /// Writes `~/.codex/config.toml` (merged) and mirrors the key into
-    /// `~/.codex/auth.json`, returning a short summary.
+    /// Writes the `freebuff.config.toml` overlay (`codex -p freebuff` 唯一通道）,
+    /// strips legacy Freebuff fragments from the base config (never creates it),
+    /// and mirrors the key into `~/.codex/auth.json`, returning a short summary.
     @discardableResult
     public func writeCodexConfig(apiKey: String, model: String, smallFastModel: String? = nil) throws -> String {
         let configURL = codexConfigURL
-        let existed = FileManager.default.fileExists(atPath: configURL.path)
-        try Self.backupIfNeeded(configURL)
+        let baseExisted = FileManager.default.fileExists(atPath: configURL.path)
         try Self.backupIfNeeded(codexAuthURL)
+        try Self.backupIfNeeded(codexProfileURL)
         try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try codexConfigContent(apiKey: apiKey, model: model, smallFastModel: smallFastModel).write(to: configURL, atomically: true, encoding: .utf8)
+        try codexProfileContent(apiKey: apiKey, model: model, smallFastModel: smallFastModel).write(to: codexProfileURL, atomically: true, encoding: .utf8)
+        var cleanedNote = ""
+        if baseExisted {
+            let existing = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
+            let cleaned = cleanedCodexBaseConfig()
+            if cleaned != existing.trimmingCharacters(in: .whitespacesAndNewlines) {
+                try Self.backupIfNeeded(configURL)
+                try (cleaned + "\n").write(to: configURL, atomically: true, encoding: .utf8)
+                cleanedNote = "、base 内旧残留已清理"
+            }
+        }
         try codexAuthContent(apiKey: apiKey).write(to: codexAuthURL, atomically: true, encoding: .utf8)
-        return existed
-            ? "已更新 \(codexConfigPath)（Key 已写入 provider 配置，无需环境变量；原文件备份于同目录 *.freebuff-backup），重新打开终端后运行 codex"
-            : "已创建 \(codexConfigPath)（Key 已写入 provider 配置，无需环境变量），重新打开终端后运行 codex"
+        let usage = "用 codex -p freebuff 启动（原有默认配置不动）"
+        return "已写入 \(codexProfilePath)\(cleanedNote)（Key 已写入 provider 配置，无需环境变量；原文件备份于同目录 *.freebuff-backup），\(usage)"
     }
 
     /// Fallback command exporting the key as the provider's env var, for Codex
@@ -318,6 +344,7 @@ public struct ClientConfigWriter: Sendable {
             if inBlock {
                 let isBlockContent =
                     trimmed.hasPrefix("# 模型能力：")
+                    || trimmed.hasPrefix("# 用法：")
                     || trimmed.hasPrefix("model = ")
                     || trimmed.hasPrefix("model_small_fast = ")
                     || trimmed.hasPrefix("model_provider = ")

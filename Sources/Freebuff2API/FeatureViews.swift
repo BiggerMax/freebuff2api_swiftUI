@@ -55,7 +55,7 @@ struct AccountUsageView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 60)
                     } else {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                        TimelineView(.periodic(from: .now, by: 5)) { context in
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(model.accountUsage) { entry in
                                     AccountUsageRow(
@@ -74,13 +74,7 @@ struct AccountUsageView: View {
             }
         }
         .background(AppPalette.page)
-        .task {
-            await model.refreshAccountsNow()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                await model.refreshAccountsNow()
-            }
-        }
+        .task { await model.refreshAccountsNow() }
     }
 
     static func formattedBytes(_ bytes: Int64) -> String {
@@ -275,38 +269,16 @@ private struct PremiumQuotaChip: View {
 struct APIGuideView: View {
     @Environment(AppModel.self) private var model
 
-    private var baseURL: String { "http://127.0.0.1:8877/v1" }
-    private var apiKey: String { model.apiKey.isEmpty ? "freebuff-default-key" : model.apiKey }
-    private var selectedModel: String { model.selectedModel }
-
-    /// The complete connection info (base URL + local API Key + model), plus a
-    /// ready-to-run curl example, copied with one click.
-    private var connectionInfo: String {
-        """
-        Base URL: \(baseURL)
-        API Key: \(apiKey)
-        Model: \(selectedModel)
-
-        curl \(baseURL)/chat/completions \\
-          -H "Authorization: Bearer \(apiKey)" \\
-          -H "Content-Type: application/json" \\
-          -d '{"model":"\(selectedModel)","messages":[{"role":"user","content":"你好"}]}'
-        """
-    }
-
     var body: some View {
-        @Bindable var model = model
-        return ScrollView {
+        ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                PageHeader(icon: "link", title: "API 接入指南", subtitle: "复制下面的地址和示例，即可连接本地服务", tint: AppPalette.blue) {
-                    CopyButton(value: connectionInfo, title: "复制完整连接信息")
-                }
+                PageHeader(icon: "link", title: "API 接入指南", subtitle: "连接信息见侧边栏；以下为各客户端一键配置", tint: AppPalette.blue)
 
                 if model.apiKeyWasAutoRotated {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(AppPalette.warm)
-                        Text("检测到旧 Key 与 Freebuff authToken 相同，已自动更换为新的随机 Key。请复制上面的新连接信息，并更新所有客户端的 API Key（旧 Key 现在会返回 401）。")
+                        Text("检测到旧 Key 与 Freebuff authToken 相同，已自动更换为新的随机 Key。请用侧边栏“复制接入信息”复制新连接信息，并更新所有客户端的 API Key（旧 Key 现在会返回 401）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -314,152 +286,9 @@ struct APIGuideView: View {
                     .softCard(padding: 13)
                 }
 
-                GuideSection(number: "01", title: "确认服务已启动", subtitle: "应用启动后会自动监听本机 8877 端口。") {
-                    HStack {
-                        StatusPill(
-                            title: model.isServerRunning ? "服务运行中" : "服务未启动",
-                            color: model.isServerRunning ? AppPalette.mint : AppPalette.warm,
-                            icon: model.isServerRunning ? "checkmark" : "exclamationmark"
-                        )
-                        Spacer()
-                        CopyButton(value: "http://127.0.0.1:8877/healthz", title: "复制健康检查地址")
-                        Button(model.isServerRunning ? "重启服务" : "启动服务") {
-                            if model.isServerRunning { model.stopServer() }
-                            model.startServer()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppPalette.violet)
-                    }
+                GuideSection(number: "01", title: "一键配置 Claude Code / Codex / Pi", subtitle: "用 Tab 切换工具，每个工具可分别选择主模型与后台快速模型（Pi 仅主模型），自动写入 ~/.claude、~/.codex 与 ~/.pi 配置文件。") {
+                    AgentConfigTabs()
                 }
-
-                GuideSection(number: "02", title: "复制连接信息", subtitle: "在 Cherry Studio、Chatbox、Cursor 或其他 OpenAI 客户端中填写。") {
-                    GuideRow(label: "Base URL", value: baseURL)
-                    Divider()
-                    GuideRow(label: "API Key", value: apiKey, sensitive: true)
-                    Divider()
-                    HStack {
-                        Text("Model")
-                            .font(.subheadline.weight(.medium))
-                            .frame(width: 90, alignment: .leading)
-                        Picker("模型", selection: $model.selectedModel) {
-                            ForEach(ModelCatalog.sortedByGroup()) { item in
-                                Text(item.pickerLabel).tag(item.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 420)
-                        // 手动同步 freebuff CLI 的 Unlimited / Premium 模型分组。
-                        Button {
-                            model.refreshModelCatalog()
-                        } label: {
-                            if case .refreshing = model.modelCatalogState {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(model.modelCatalogState == .refreshing)
-                        .help("同步 freebuff CLI 的 Unlimited / Premium 模型分组")
-                        Spacer()
-                    }
-                    if let selected = ModelCatalog.sortedByGroup().first(where: { $0.id == model.selectedModel }) {
-                        HStack(spacing: 8) {
-                            PermissionBadge(label: selected.groupLabel, isPremium: selected.group == "premium")
-                            Text(selected.displayName ?? selected.id)
-                                .font(.caption.weight(.medium))
-                            Text("权限档位，与 freebuff CLI 的 Unlimited / Premium 分组一致")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    Text("Unlimited：GLM 5.3 Flash · MiMo 2.5 · DeepSeek V4 Flash 07/31　Premium：GPT-5.6 Luna · Solar Pro 4")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    Text("API Key 为设置页自定义的本地 Key，切勿填写 Freebuff authToken。")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-
-                GuideSection(number: "03", title: "一键配置 Claude Code / Codex / Pi", subtitle: "每个工具可分别选择主模型与后台快速模型（Pi 仅主模型），自动写入 ~/.claude、~/.codex 与 ~/.pi 配置文件。") {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ToolConfigCard(
-                            icon: "terminal.fill",
-                            tint: AppPalette.warm,
-                            toolName: "Claude Code",
-                            configPath: "~/.claude/settings.json",
-                            summary: "主模型写入 ANTHROPIC_MODEL，后台快速模型写入 ANTHROPIC_SMALL_FAST_MODEL（文件摘要、子代理等轻量任务）；重启终端后直接运行 claude。",
-                            mainModel: $model.claudeModel,
-                            smallFastModel: $model.claudeSmallFastModel,
-                            snippet: model.claudeSettingsSnippet,
-                            writeTitle: "一键写入",
-                            writeAction: { model.configureClaudeCode() }
-                        )
-                        Divider().opacity(0.45)
-                        ToolConfigCard(
-                            icon: "chevron.left.forwardslash.chevron.right",
-                            tint: AppPalette.violet,
-                            toolName: "Codex",
-                            configPath: "~/.codex/config.toml",
-                            summary: "写入自定义 provider（Responses API），主模型写入 model，后台快速模型写入 model_small_fast；API Key 直接嵌入 provider 配置，重启终端后直接运行 codex。",
-                            mainModel: $model.codexModel,
-                            smallFastModel: $model.codexSmallFastModel,
-                            snippet: "\(model.codexConfigSnippet)\n\n# \(model.codexAuthPath)\n\(model.codexAuthSnippet)",
-                            writeTitle: "一键写入",
-                            writeAction: { model.configureCodex() }
-                        )
-                        Divider().opacity(0.45)
-                        ToolConfigCard(
-                            icon: "target",
-                            tint: AppPalette.blue,
-                            toolName: "Pi",
-                            configPath: "~/.pi/agent/models.json · settings.json",
-                            summary: "注册 Freebuff provider（OpenAI Chat Completions，API Key 直接写入 models.json），并把默认 provider 与主模型写入 settings.json；重启终端后直接运行 pi。",
-                            mainModel: $model.piModel,
-                            smallFastModel: nil,
-                            snippet: "\(model.piModelsSnippet)\n\n# \(model.piSettingsPath)\n\(model.piSettingsSnippet)",
-                            writeTitle: "一键写入",
-                            writeAction: { model.configurePi() }
-                        )
-                    }
-                }
-
-                GuideSection(number: "04", title: "OpenAI / curl", subtitle: "最简单的命令行测试方式。") {
-                    CodeBlock(title: "获取模型列表", code: "curl \(baseURL)/models \\\n  -H \"Authorization: Bearer \(apiKey)\"")
-                    CodeBlock(title: "发送对话请求", code: "curl \(baseURL)/chat/completions \\\n  -H \"Authorization: Bearer \(apiKey)\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"\(selectedModel)\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'")
-                }
-
-                GuideSection(number: "05", title: "Python OpenAI SDK", subtitle: "兼容所有使用 OpenAI-compatible API 的客户端。") {
-                    CodeBlock(title: "Python", code: #"""
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="\(baseURL)",
-    api_key="\(apiKey)",
-)
-
-result = client.chat.completions.create(
-    model="\(selectedModel)",
-    messages=[{"role": "user", "content": "你好"}],
-)
-print(result.choices[0].message.content)
-"""#)
-                }
-
-                GuideSection(number: "06", title: "Anthropic Messages", subtitle: "Anthropic SDK 使用本地 Messages API。") {
-                    CodeBlock(title: "curl", code: "curl \(baseURL)/messages \\\n  -H \"x-api-key: \(apiKey)\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"\(selectedModel)\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'")
-                }
-
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "lock.shield.fill")
-                        .foregroundStyle(AppPalette.mint)
-                    Text("安全提示：当前服务只监听 127.0.0.1，同一台 Mac 上的客户端可以访问；其他设备无法直接访问，也不会把 API 暴露到公网。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .softCard(padding: 13)
             }
             .padding(30)
             .frame(maxWidth: 900)
@@ -495,22 +324,73 @@ private struct GuideSection<Content: View>: View {
     }
 }
 
-private struct GuideRow: View {
-    let label: String
-    let value: String
-    var sensitive = false
+/// 一键配置区：用分段 Tab 在 Claude Code / Codex / Pi 之间切换，
+/// 避免三个配置卡片同时堆叠展示，每次只聚焦一个工具。
+private struct AgentConfigTabs: View {
+    @Environment(AppModel.self) private var model
+
+    private enum Agent: String, CaseIterable, Identifiable {
+        case claudeCode = "Claude Code"
+        case codex = "Codex"
+        case pi = "Pi"
+        var id: String { rawValue }
+    }
+
+    @State private var selected: Agent = .claudeCode
 
     var body: some View {
-        HStack {
-            Text(label)
-                .font(.subheadline.weight(.medium))
-                .frame(width: 90, alignment: .leading)
-            Text(sensitive ? String(repeating: "•", count: min(value.count, 18)) : value)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            Spacer()
-            CopyButton(value: value, title: "复制 \(label)")
+        @Bindable var model = model
+        return VStack(alignment: .leading, spacing: 16) {
+            Picker("Agent", selection: $selected) {
+                ForEach(Agent.allCases) { agent in
+                    Text(agent.rawValue).tag(agent)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 360)
+
+            switch selected {
+            case .claudeCode:
+                ToolConfigCard(
+                    icon: "terminal.fill",
+                    tint: AppPalette.warm,
+                    toolName: "Claude Code",
+                    configPath: "~/.claude/settings.json",
+                    summary: "主模型写入 ANTHROPIC_MODEL，后台快速模型写入 ANTHROPIC_SMALL_FAST_MODEL（文件摘要、子代理等轻量任务）；重启终端后直接运行 claude。",
+                    mainModel: $model.claudeModel,
+                    smallFastModel: $model.claudeSmallFastModel,
+                    snippet: model.claudeSettingsSnippet,
+                    writeTitle: "一键写入",
+                    writeAction: { model.configureClaudeCode() }
+                )
+            case .codex:
+                ToolConfigCard(
+                    icon: "chevron.left.forwardslash.chevron.right",
+                    tint: AppPalette.violet,
+                    toolName: "Codex",
+                    configPath: "~/.codex/freebuff.config.toml",
+                    summary: "写入 codex -p freebuff 叠加配置（含 provider，主配置不动）；base 内旧残留（profile 表/顶层裸键）同步清理。用 codex -p freebuff 启动。",
+                    mainModel: $model.codexModel,
+                    smallFastModel: $model.codexSmallFastModel,
+                    snippet: "\(model.codexProfileSnippet)\n# base 内旧残留同步清理（不动其他配置）",
+                    writeTitle: "一键写入",
+                    writeAction: { model.configureCodex() }
+                )
+            case .pi:
+                ToolConfigCard(
+                    icon: "target",
+                    tint: AppPalette.blue,
+                    toolName: "Pi",
+                    configPath: "~/.pi/agent/models.json · settings.json",
+                    summary: "注册 Freebuff provider（OpenAI Chat Completions，API Key 直接写入 models.json），并把默认 provider 与主模型写入 settings.json；重启终端后直接运行 pi。",
+                    mainModel: $model.piModel,
+                    smallFastModel: nil,
+                    snippet: "\(model.piModelsSnippet)\n\n# \(model.piSettingsPath)\n\(model.piSettingsSnippet)",
+                    writeTitle: "一键写入",
+                    writeAction: { model.configurePi() }
+                )
+            }
         }
     }
 }
@@ -573,7 +453,7 @@ private struct CodeBlock: View {
     }
 }
 
-private struct CopyButton: View {
+struct CopyButton: View {
     let value: String
     let title: String
     @State private var copied = false
@@ -781,13 +661,9 @@ struct ModelsView: View {
         }
         .background(AppPalette.page)
         .task {
-            // 目录尚未拉取或已过期时先补一次后台拉取；随后按轮询间隔（成功 6 小时、
-            // 失败逐级退避）自动保持目录与实际模型名称最新。失败回退内置基线。
-            if model.modelCatalogIsStale { await model.pollModelCatalog() }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: model.catalogRefreshInterval)
-                if model.modelCatalogIsStale { await model.pollModelCatalog() }
-            }
+            // 打开页面时若目录过期且退避到期则补一次拉取；持续维持由 AppModel
+            // 的共享轮询按 catalogRefreshInterval 节流负责。失败回退内置基线。
+            await model.pollModelCatalogIfDue()
         }
     }
 
@@ -860,6 +736,13 @@ struct AccountsView: View {
                     Button { model.refreshAccounts() } label: { Label("刷新状态", systemImage: "arrow.clockwise") }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    Button { model.refreshPremiumQuotas() } label: {
+                        Label(model.isRefreshingQuotas ? "查额度中…" : "刷新额度", systemImage: "creditcard.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isRefreshingQuotas || model.tokens.isEmpty)
+                    .help("逐号只读查询 premium 额度，不消耗额度")
                 }
 
                 HStack(spacing: 14) {
@@ -884,7 +767,7 @@ struct AccountsView: View {
                     .frame(maxWidth: .infinity)
                     .softCard()
                 } else {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                    TimelineView(.periodic(from: .now, by: 5)) { context in
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Label("账号明细", systemImage: "list.bullet.rectangle")
@@ -894,9 +777,13 @@ struct AccountsView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                             }
+                            let detailsByMasked = Dictionary(uniqueKeysWithValues: model.accountDetails.map { ($0.maskedID, $0) })
+                            let quotasByMasked = Dictionary(uniqueKeysWithValues: model.premiumQuotas.map { ($0.maskedToken, $0) })
                             ForEach(Array(model.tokens.enumerated()), id: \.offset) { index, token in
+                                let masked = AccountPool.maskedID(for: token)
                                 AccountPoolRow(
-                                    detail: model.accountDetails.first { $0.maskedID == AccountPool.maskedID(for: token) },
+                                    detail: detailsByMasked[masked],
+                                    quota: quotasByMasked[masked],
                                     now: context.date,
                                     onRemove: { model.removeToken(at: index) }
                                 )
@@ -925,6 +812,7 @@ struct AccountsView: View {
 
 private struct AccountPoolRow: View {
     let detail: AccountDetail?
+    let quota: FreebuffCore.PremiumQuota?
     let now: Date
     let onRemove: () -> Void
 
@@ -932,46 +820,56 @@ private struct AccountPoolRow: View {
     private var failures: Int { detail?.consecutiveFailures ?? 0 }
 
     var body: some View {
-        HStack(spacing: 12) {
-            IconBadge(
-                systemName: isCooling ? "clock.fill" : "person.crop.circle.fill",
-                tint: isCooling ? AppPalette.warm : AppPalette.mint,
-                size: 36
-            )
-            VStack(alignment: .leading, spacing: 3) {
-                Text(detail?.maskedID ?? "••••••")
-                    .font(.subheadline.monospaced().weight(.medium))
-                    .textSelection(.enabled)
-                if isCooling, let until = detail?.coolsUntil {
-                    Text("冷却中 · \(Self.formattedRemaining(until.timeIntervalSince(now))) 后自动恢复")
-                        .font(.caption)
-                        .foregroundStyle(AppPalette.warm)
-                } else if failures > 0 {
-                    Text("连续失败 \(failures) 次，等待轮换（不展示完整 token）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if let lastUsed = detail?.lastUsed {
-                    Text("可用 · 上次使用 \(Self.relativeTime(lastUsed, now: now))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("可用 · 尚未使用")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                IconBadge(
+                    systemName: isCooling ? "clock.fill" : "person.crop.circle.fill",
+                    tint: isCooling ? AppPalette.warm : AppPalette.mint,
+                    size: 36
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(detail?.maskedID ?? "••••••")
+                        .font(.subheadline.monospaced().weight(.medium))
+                        .textSelection(.enabled)
+                    if isCooling, let until = detail?.coolsUntil {
+                        Text("冷却中 · \(Self.formattedRemaining(until.timeIntervalSince(now))) 后自动恢复")
+                            .font(.caption)
+                            .foregroundStyle(AppPalette.warm)
+                    } else if failures > 0 {
+                        Text("连续失败 \(failures) 次，等待轮换（不展示完整 token）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let lastUsed = detail?.lastUsed {
+                        Text("可用 · 上次使用 \(Self.relativeTime(lastUsed, now: now))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("可用 · 尚未使用")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                Spacer()
+                StatusPill(
+                    title: isCooling ? "COOLING" : "READY",
+                    color: isCooling ? AppPalette.warm : AppPalette.mint,
+                    icon: isCooling ? "clock" : "checkmark"
+                )
+                Button(role: .destructive, action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("移除该账号")
             }
-            Spacer()
-            StatusPill(
-                title: isCooling ? "COOLING" : "READY",
-                color: isCooling ? AppPalette.warm : AppPalette.mint,
-                icon: isCooling ? "clock" : "checkmark"
-            )
-            Button(role: .destructive, action: onRemove) {
-                Image(systemName: "xmark.circle.fill")
+            if let quota {
+                Divider()
+                PremiumQuotaChip(quota: quota)
+            } else {
+                Text("Premium 额度未知 — 点右上“刷新额度”查询")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("移除该账号")
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 12)
@@ -990,6 +888,249 @@ private struct AccountPoolRow: View {
         if interval < 3600 { return "\(Int(interval / 60)) 分钟前" }
         if interval < 86400 { return "\(Int(interval / 3600)) 小时前" }
         return "\(Int(interval / 86400)) 天前"
+    }
+}
+
+struct EgressView: View {
+    @State private var snapshot: EgressSnapshot?
+    @State private var findings: [EgressFinding] = []
+    @State private var isChecking = false
+    @State private var errorMessage: String?
+    @State private var checkedAt: Date?
+    @State private var tzMode: TimezoneMode = ClientIdentity.timezoneMode
+    @State private var customTimezone = ClientIdentity.reportedTimezoneOverride ?? ""
+    @State private var overrideNotice: String?
+
+    /// 参与一致性比对的上报时区（覆写生效时即覆写值）。
+    private var localTimezone: String { ClientIdentity.effectiveTimezone() }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                PageHeader(
+                    icon: "network.badge.shield.half.filled",
+                    title: "出口自检",
+                    subtitle: "当前出口 IP 地理 · ASN 类型 · 代理特征 · 时区一致性",
+                    tint: AppPalette.blue
+                ) {
+                    Button { Task { await runCheck() } } label: {
+                        Label(isChecking ? "检测中…" : "重新检测", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isChecking)
+                }
+
+                HStack(spacing: 14) {
+                    OverviewMetric(icon: "globe", value: snapshot?.countryCode ?? "—", title: "出口国家", tint: AppPalette.blue)
+                    OverviewMetric(icon: "server.rack", value: asnVerdict, title: "ASN", tint: asnTint)
+                    OverviewMetric(icon: "clock.fill", value: tzVerdict, title: "时区一致", tint: tzTint)
+                }
+
+                if let errorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(AppPalette.warm)
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .softCard()
+                }
+
+                if !findings.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("检测结论", systemImage: "list.bullet.rectangle")
+                                .font(.headline)
+                            Spacer()
+                            if let checkedAt {
+                                Text("检测于 \(checkedAt.formatted(date: .omitted, time: .shortened)) · 本机时区 \(localTimezone)\(snapshot.map { " · 数据源 \($0.source)" } ?? "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        ForEach(findings) { finding in
+                            HStack(alignment: .top, spacing: 12) {
+                                IconBadge(
+                                    systemName: finding.verdict == .clean ? "checkmark.circle.fill"
+                                        : finding.verdict == .warning ? "exclamationmark.circle.fill" : "xmark.circle.fill",
+                                    tint: finding.verdict == .clean ? AppPalette.mint
+                                        : finding.verdict == .warning ? AppPalette.warm : .red,
+                                    size: 34
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(finding.title)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(finding.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                    .softCard()
+                } else if !isChecking && errorMessage == nil {
+                    Text("点击右上“重新检测”开始（走系统代理，所见即上游所见）。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .softCard()
+                }
+
+                timezoneOverrideCard
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("说明", systemImage: "info.circle")
+                        .font(.headline)
+                    Text("数据源优先 ipinfo.io（全字段）；其免费配额被共享出口烧完时会报 429，此时自动降级到 Cloudflare trace（仅 IP+国家）。“机房/代理”结论是 org/hostname 关键词启发式，只做提醒。权威 privacy 标记需付费 API 才能确认。账号安全要点：固定单一干净出口、上报时区与出口一致（系统改不了就用上方覆写）、单 IP 少号、遵守冷却。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .softCard()
+            }
+            .padding(30)
+            .frame(maxWidth: 900)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(AppPalette.page)
+        .task { await runCheck() }
+    }
+
+    private var asnVerdict: String {
+        guard let snapshot else { return "—" }
+        return EgressCheck.hostingHits(org: snapshot.org, hostname: snapshot.hostname).isEmpty ? "住宅/未知" : "疑似机房"
+    }
+
+    private var asnTint: Color {
+        guard snapshot != nil else { return .secondary }
+        return asnVerdict == "疑似机房" ? .red : AppPalette.mint
+    }
+
+    private var tzVerdict: String {
+        guard let snapshot else { return "—" }
+        switch EgressCheck.timezoneConsistent(ipTimezone: snapshot.ipTimezone, localTimezone: localTimezone) {
+        case .some(true): return "一致"
+        case .some(false): return "不一致"
+        case .none: return "未知"
+        }
+    }
+
+    private var tzTint: Color {
+        tzVerdict == "一致" ? AppPalette.mint : (tzVerdict == "未知" ? .secondary : AppPalette.warm)
+    }
+
+    private func runCheck() async {
+        isChecking = true
+        errorMessage = nil
+        defer { isChecking = false }
+        do {
+            let snap = try await EgressCheck.fetchSnapshot()
+            snapshot = snap
+            // 自动模式：每次检测后同步为出口 IP 时区（VPN 换国家后重测即切换）。
+            if tzMode == .auto, ClientIdentity.noteAutoTimezone(snap.ipTimezone) {
+                overrideNotice = "已同步出口时区 \(snap.ipTimezone ?? "")，后续上游请求即生效。"
+            }
+            findings = EgressCheck.evaluate(snap, localTimezone: localTimezone)
+            checkedAt = Date()
+        } catch {
+            errorMessage = EgressCheck.friendlyMessage(for: error)
+        }
+    }
+
+    private var timezoneOverrideCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("上报时区", systemImage: "clock.badge.checkmark")
+                    .font(.headline)
+                Spacer()
+                StatusPill(
+                    title: ClientIdentity.effectiveTimezone(),
+                    color: AppPalette.mint,
+                    icon: "checkmark"
+                )
+            }
+            Text("只改变发往上游的时区字段（device/广告链），不碰系统设置。自动模式每次检测后同步为出口 IP 时区；VPN 换国家后重测一次即切换。当前上报：\(ClientIdentity.effectiveTimezone())（系统：\(TimeZone.current.identifier)）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("模式", selection: $tzMode) {
+                Text("跟随系统").tag(TimezoneMode.system)
+                Text("自动跟随出口").tag(TimezoneMode.auto)
+                Text("手动指定").tag(TimezoneMode.manual)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .onChange(of: tzMode) { _, newValue in
+                ClientIdentity.timezoneMode = newValue
+                if newValue == .manual {
+                    if ClientIdentity.isValidTimezone(customTimezone) {
+                        ClientIdentity.reportedTimezoneOverride = customTimezone
+                        overrideNotice = "上报时区已设为 \(customTimezone)。"
+                    } else {
+                        customTimezone = snapshot?.ipTimezone ?? ClientIdentity.presets[0]
+                        ClientIdentity.reportedTimezoneOverride = customTimezone
+                        overrideNotice = "上报时区已设为 \(customTimezone)。"
+                    }
+                } else if newValue == .auto {
+                    if ClientIdentity.noteAutoTimezone(snapshot?.ipTimezone) {
+                        overrideNotice = "已同步出口时区 \(ClientIdentity.autoTimezone ?? "")。"
+                    } else {
+                        overrideNotice = "自动模式已开启，下次检测后同步出口时区。"
+                    }
+                } else {
+                    overrideNotice = "已恢复跟随系统。"
+                }
+                refreshFindingsTimezone()
+            }
+            if tzMode == .manual {
+                TextField("IANA 时区，如 Europe/London", text: $customTimezone)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.subheadline.monospaced())
+                    .onSubmit { applyCustomTimezone() }
+                HStack(spacing: 8) {
+                    ForEach(ClientIdentity.presets, id: \.self) { preset in
+                        Button(preset) {
+                            customTimezone = preset
+                            applyCustomTimezone()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Spacer()
+                    Button("应用") { applyCustomTimezone() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(AppPalette.violet)
+                        .controlSize(.small)
+                }
+            }
+            if let overrideNotice {
+                Text(overrideNotice)
+                    .font(.caption)
+                    .foregroundStyle(AppPalette.mint)
+            }
+        }
+        .softCard()
+    }
+
+    private func applyCustomTimezone() {
+        let value = customTimezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ClientIdentity.isValidTimezone(value) else {
+            overrideNotice = "“\(value)”不是合法 IANA 时区，未保存。"
+            return
+        }
+        ClientIdentity.reportedTimezoneOverride = value
+        overrideNotice = "上报时区已设为 \(value)，后续上游请求即生效。"
+        refreshFindingsTimezone()
+    }
+
+    /// 覆写变化后，用新上报时区重算时区一致性（不重新联网）。
+    private func refreshFindingsTimezone() {
+        guard let snapshot else { return }
+        findings = EgressCheck.evaluate(snapshot, localTimezone: localTimezone)
     }
 }
 
@@ -1079,6 +1220,33 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                SettingsCard(title: "请求策略", icon: "slider.horizontal.2.square") {
+                    SettingRow(title: "全局上游并发", detail: model.maxUpstreamConcurrency == 1 ? "全局串行，免费档最稳" : "最多 \(model.maxUpstreamConcurrency) 路在途，超出排队") {
+                        Stepper("\(model.maxUpstreamConcurrency)", value: $model.maxUpstreamConcurrency, in: 1...4)
+                            .font(.caption.monospaced())
+                    }
+                    Divider()
+                    SettingRow(title: "默认思考档位", detail: "仅请求未指定时生效，按模型可用档过滤") {
+                        Picker("默认思考档位", selection: Binding(
+                            get: { model.defaultReasoningEffort ?? "" },
+                            set: { model.defaultReasoningEffort = $0.isEmpty ? nil : $0 }
+                        )) {
+                            Text("跟随上游").tag("")
+                            Text("minimal").tag("minimal")
+                            Text("low").tag("low")
+                            Text("medium").tag("medium")
+                            Text("high").tag("high")
+                            Text("xhigh").tag("xhigh")
+                            Text("max").tag("max")
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                    Text("API 仍可逐请求覆盖：chat 用 reasoning_effort、Responses 用 reasoning.effort、Anthropic 用 thinking.budget_tokens；超出模型档位的逐请求值会被钳制到最近可用档。无档位模型（如 MiniMax）不受默认档影响。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 SettingsCard(title: "公网访问", icon: "globe.americas.fill") {
                     PublicAccessView()
                 }
@@ -1116,7 +1284,7 @@ private struct ActiveSessionsView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
+                TimelineView(.periodic(from: .now, by: 5)) { context in
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(model.activeSessions) { session in
                             HStack(spacing: 10) {
@@ -1151,12 +1319,7 @@ private struct ActiveSessionsView: View {
                 }
             }
         }
-        .task {
-            while !Task.isCancelled {
-                await model.refreshActiveSessions()
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
+        .task { await model.refreshActiveSessions() }
     }
 
     private static func formattedRemaining(_ interval: TimeInterval) -> String {
@@ -1360,12 +1523,7 @@ struct PublicAccessView: View {
                 }
             }
         }
-        .task {
-            while !Task.isCancelled {
-                await model.refreshTunnelUsage()
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
+        .task { await model.refreshTunnelUsage() }
     }
 
     private var accessText: String {
@@ -1547,7 +1705,7 @@ struct TokenManagementRow: View {
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
             Spacer()
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+            TimelineView(.periodic(from: .now, by: 5)) { context in
                 if isCooling, let until = detail?.coolsUntil {
                     Text("冷却 \(Self.formattedRemaining(until.timeIntervalSince(context.date)))")
                         .font(.caption2.monospaced())

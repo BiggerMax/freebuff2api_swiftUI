@@ -60,9 +60,22 @@ public final class LocalHTTPServer: @unchecked Sendable {
         connection.start(queue: queue)
     }
 
+    /// 一次请求读等待的空闲超时：半开/慢速连接超过此时长直接断开，
+    /// 避免异常客户端永久占住连接与缓冲。
+    private static let receiveIdleTimeout: TimeInterval = 30
+
     private func receive(from connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, _ in
+        let idleTimer = DispatchWorkItem { connection.cancel() }
+        queue.asyncAfter(deadline: .now() + Self.receiveIdleTimeout, execute: idleTimer)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            idleTimer.cancel()
             guard let self else {
+                connection.cancel()
+                return
+            }
+            // 连接已断开/被取消：立即停止，不要继续递归 receive
+            // （否则会在已取消的连接上以错误快速空转）。
+            guard error == nil else {
                 connection.cancel()
                 return
             }
@@ -171,7 +184,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             return .data(status: 204, body: Data(), contentType: "application/json")
         }
         if request.method == "GET", request.path == "/healthz" {
-            return .text(status: 200, body: "{\"status\":\"ok\",\"version\":\"0.1.0\"}")
+            return .text(status: 200, body: "{\"status\":\"ok\",\"version\":\"\(AppInfo.version)\"}")
         }
         if request.method == "GET", (request.path == "/v1/models" || request.path == "/models") {
             return .text(status: 200, body: ModelCatalog.modelsListJSON())

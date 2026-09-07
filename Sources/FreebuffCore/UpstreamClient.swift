@@ -49,19 +49,24 @@ public actor UpstreamClient {
         try? await Task.sleep(for: .seconds(Self.chainGap))
     }
 
+    /// 本客户端只承载 session/run/广告/usage 等短交互，默认 10s 快失败（对齐
+    /// Node 版 SESSION_TIMEOUT_MS）：卡住的建会话请求会同时占着全局串行闸 +
+    /// 会话闸，把同会话后续请求和所有账号的请求一起拖死。流式走 `stream`
+    ///（自身不限总时长）；如将来有长轮询类调用，请显式传更大的 `timeout`。
     public func request(
         path: String,
         method: String = "GET",
         token: String? = nil,
         body: Data? = nil,
-        headers extraHeaders: [String: String] = [:]
+        headers extraHeaders: [String: String] = [:],
+        timeout: TimeInterval = 10
     ) async throws -> UpstreamResponse {
         await paceNext()
         let url = baseURL.appending(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
-        request.timeoutInterval = 45
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

@@ -107,7 +107,8 @@ struct UpstreamMockTests {
 
         var request = URLRequest(url: URL(string: "http://127.0.0.1:18992/v1/messages")!)
         request.httpMethod = "POST"
-        request.httpBody = Data("{\"model\":\"claude-sonnet-4-20250514\",\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"find swift\"}]}".utf8)
+        // 未知模型现在会被显式拒绝（400），此处使用目录内模型验证工具调用转换。
+        request.httpBody = Data("{\"model\":\"deepseek/deepseek-v4-flash\",\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"find swift\"}]}".utf8)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
 
@@ -314,7 +315,7 @@ struct UpstreamMockTests {
     }
 
     @Test
-    func reapsIdleSessionsToFreeAccountSlot() async throws {
+    func keepsLiveIdleSessionsAndReapsOnlyExpired() async throws {
         let state = IdleSessionMockState()
         let upstream = LocalHTTPServer(port: 18998)
         upstream.requestHandler = { request in
@@ -380,14 +381,24 @@ struct UpstreamMockTests {
         // The first request reused the existing active session, no new one created.
         #expect(await state.posts() == 0)
 
-        // Simulate the periodic reaper firing after the session went idle beyond the
-        // 10-minute reclaim window.
+        // Idle-but-live sessions must survive the reaper: deleting one forces a
+        // quota-burning recreate on the next request (premium pool is 4/day).
         await service.reapIdleSessions(now: started.addingTimeInterval(11 * 60))
+        #expect(await state.isDeleted() == false)
+
+        // A request after the reap still reuses the live session.
+        let second = try await sendChat()
+        #expect(second.contains("reaped ok"))
+        #expect(await state.posts() == 0)
+
+        // Only genuinely expired sessions are reclaimed (mock expiresAt is
+        // 2030-01-01, so reap past that date).
+        await service.reapIdleSessions(now: Date(timeIntervalSince1970: 1924905600)) // 2031-01-01
         #expect(await state.isDeleted())
 
         // A fresh request creates a new session instead of reusing the reaped one.
-        let second = try await sendChat()
-        #expect(second.contains("reaped ok"))
+        let third = try await sendChat()
+        #expect(third.contains("reaped ok"))
         #expect(await state.posts() == 1)
     }
 
@@ -1766,7 +1777,8 @@ struct UpstreamMockTests {
     @Test
     func fallbackExhaustionDoesNotLoopForever() async throws {
         // 场景：保底模型（deepseek/deepseek-v4-flash）自身也全账号 429。期望：
-        // 不再二次降级（避免无限循环），把“所有账号冷却”如实返回给客户端。
+        // 降级链走到 MiMo，但全部账号仍在冷却且超出驱逐宽限，无可用候选，
+        // 不再发起上游调用、不无限循环，把“所有账号冷却”如实返回给客户端。
         let upstream = LocalHTTPServer(port: 19032)
         upstream.requestHandler = { request in
             switch request.path {
@@ -2187,7 +2199,7 @@ struct UpstreamMockTests {
         // 对齐 workers buildUpstreamPayload 的协议契约：
         // - BUFFY 前缀字节级注入 + system 消息 ephemeral cache_control；
         // - stop 默认哨兵 / provider.data_collection deny；
-        // - codebuff_metadata.client_id = stableFingerprint(runId)、cost_mode=free；
+        // - codebuff_metadata.client_id = clientIdForSession(instanceID)、cost_mode=free；
         // - end_turn 工具签名注入。
         final class BodyRecorder: @unchecked Sendable {
             let lock = NSLock()
@@ -2253,11 +2265,368 @@ struct UpstreamMockTests {
         // 工具集签名：end_turn 已混入。
         let tools = try #require(payload["tools"] as? [[String: Any]])
         #expect(tools.contains { (($0["function"] as? [String: Any])?["name"] as? String) == "end_turn" })
-        // metadata 契约：client_id = stableFingerprint(runId)，cost_mode=free。
+        // metadata 契约：client_id = clientIdForSession(instanceID) 会话级稳定，cost_mode=free。
         let metadata = try #require(payload["codebuff_metadata"] as? [String: Any])
-        #expect(metadata["client_id"] as? String == FreebuffService.stableFingerprint("run-meta-fixed"))
+        #expect(metadata["client_id"] as? String == FreebuffService.clientIdForSession(instanceID: "instance-meta"))
         #expect(metadata["run_id"] as? String == "run-meta-fixed")
         #expect(metadata["cost_mode"] as? String == "free")
         #expect((metadata["freebuff_instance_id"] as? String)?.isEmpty == false)
+    }
+
+    @Test
+    func quotaExhaustedChainDegradesToMimo() async throws {
+        // 降级链：Premium（Luna）耗尽 → Flash 耗尽 → 最终保底 MiMo 成功。
+        // 各轮 429 带 retryAfterMs=1000（1s 冷却，在 15s 驱逐宽限内），
+        // 降级轮才能实际打到上游；MiMo 返回正常流，整单 200。
+        final class ModelAttemptRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var models: [String] = []
+            func record(_ model: String) {
+                lock.lock(); models.append(model); lock.unlock()
+            }
+            var value: [String] { lock.lock(); defer { lock.unlock() }; return models }
+        }
+        let attempts = ModelAttemptRecorder()
+
+        let upstream = LocalHTTPServer(port: 19038)
+        upstream.requestHandler = { request in
+            switch request.path {
+            case "/api/v1/freebuff/session":
+                return .text(status: 200, body: "{\"status\":\"active\",\"instanceId\":\"instance-chain\",\"model\":\"mimo/mimo-v2.5\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}")
+            case "/api/v1/agent-runs":
+                return .text(status: 200, body: "{\"runId\":\"run-chain\"}")
+            case "/api/v1/chat/completions":
+                let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                let model = payload?["model"] as? String ?? "unknown"
+                attempts.record(model)
+                if model == "mimo/mimo-v2.5" {
+                    return LocalHTTPResponse(
+                        status: 200,
+                        headers: ["Content-Type": "text/event-stream", "Connection": "close"],
+                        body: AsyncThrowingStream { continuation in
+                            continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"mimo ok\"}}]}\n\n".utf8))
+                            continuation.yield(Data("data: [DONE]\n\n".utf8))
+                            continuation.finish()
+                        }
+                    )
+                }
+                return .text(status: 429, body: "{\"status\":\"rate_limited\",\"error\":\"quota exhausted\",\"retryAfterMs\":1000}")
+            default:
+                return .text(status: 404, body: "{}")
+            }
+        }
+        upstream.start()
+        defer { upstream.stop() }
+
+        let local = LocalHTTPServer(port: 19039)
+        let service = FreebuffService(server: local, upstreamBaseURL: URL(string: "http://127.0.0.1:19038")!)
+        service.installHTTPHandler()
+        await service.configure(apiKey: "mock-key", tokens: ["chain-token-000001"])
+        await service.startLocalServer()
+        defer { Task { await service.stopLocalServer() } }
+        try await Task.sleep(for: .milliseconds(100))
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19039/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{\"model\":\"openai/gpt-5.6-luna\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(String(decoding: data, as: UTF8.self).contains("mimo ok"))
+        // Luna → Flash → MiMo 各打一次上游，不多不少，不打转。
+        #expect(attempts.value == ["openai/gpt-5.6-luna", "deepseek/deepseek-v4-flash", "mimo/mimo-v2.5"])
+    }
+
+    @Test
+    func defaultReasoningEffortInjectedWhenAbsent() async throws {
+        // 全局默认档 high：Luna 未带 effort → 注入 high；
+        // MiMo 无 ladder → 不注（跟随上游）；显式带的 ultra → 钳到 max。
+        final class EffortRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var efforts: [String] = []
+            private(set) var models: [String] = []
+            func record(model: String, effort: String?) {
+                lock.lock(); models.append(model); efforts.append(effort ?? "-"); lock.unlock()
+            }
+        }
+        let recorder = EffortRecorder()
+
+        let upstream = LocalHTTPServer(port: 19010)
+        upstream.requestHandler = { request in
+            switch request.path {
+            case "/api/v1/freebuff/session":
+                return .text(status: 200, body: "{\"status\":\"active\",\"instanceId\":\"instance-effort\",\"model\":\"mimo/mimo-v2.5\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}")
+            case "/api/v1/agent-runs":
+                return .text(status: 200, body: "{\"runId\":\"run-effort\"}")
+            case "/api/v1/chat/completions":
+                let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+                recorder.record(
+                    model: payload?["model"] as? String ?? "?",
+                    effort: payload?["reasoning_effort"] as? String
+                )
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: ["Content-Type": "text/event-stream", "Connection": "close"],
+                    body: AsyncThrowingStream { continuation in
+                        continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".utf8))
+                        continuation.yield(Data("data: [DONE]\n\n".utf8))
+                        continuation.finish()
+                    }
+                )
+            default:
+                return .text(status: 404, body: "{}")
+            }
+        }
+        upstream.start()
+        defer { upstream.stop() }
+
+        let local = LocalHTTPServer(port: 19011)
+        let service = FreebuffService(server: local, upstreamBaseURL: URL(string: "http://127.0.0.1:19010")!)
+        service.installHTTPHandler()
+        await service.configure(apiKey: "mock-key", tokens: ["effort-token-000001"])
+        await service.setDefaultReasoningEffort("high")
+        await service.setMaxUpstreamConcurrency(1)
+        #expect(await service.upstreamConcurrencyLimit() == 1)
+        await service.startLocalServer()
+        defer { Task { await service.stopLocalServer() } }
+        try await Task.sleep(for: .milliseconds(100))
+
+        func chat(model: String, effortJSON: String) async throws {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:19011/v1/chat/completions")!)
+            request.httpMethod = "POST"
+            request.httpBody = Data("{\"model\":\"\(model)\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]\(effortJSON)}".utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
+            let (_, response) = try await URLSession.shared.data(for: request)
+            #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        }
+
+        try await chat(model: "openai/gpt-5.6-luna", effortJSON: "")
+        try await chat(model: "mimo/mimo-v2.5", effortJSON: "")
+        try await chat(model: "openai/gpt-5.6-luna", effortJSON: ",\"reasoning_effort\":\"ultra\"")
+        #expect(recorder.models == ["openai/gpt-5.6-luna", "mimo/mimo-v2.5", "openai/gpt-5.6-luna"])
+        // Luna 注 high；MiMo 无 ladder 不注；ultra 钳到 max。
+        #expect(recorder.efforts == ["high", "-", "max"])
+    }
+
+    /// 无 tools 请求的 max_tokens 不上游透传，但本地按字符预算硬截断（非流式）。
+    @Test
+    func maxTokensWithoutToolsCapsNonStreamingOutputLocally() async throws {
+        // 上游返回远超出预算的长文本；捕获上游 body 验证 max_tokens 已被剥离。
+        let longText = String(repeating: "ABCD", count: 100) // 400 字符
+        final class BodyRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var bodies: [String] = []
+            func record(_ body: String) { lock.lock(); bodies.append(body); lock.unlock() }
+        }
+        let recorder = BodyRecorder()
+
+        let upstream = LocalHTTPServer(port: 19080)
+        upstream.requestHandler = { request in
+            switch request.path {
+            case "/api/v1/freebuff/session":
+                return .text(status: 200, body: "{\"status\":\"active\",\"instanceId\":\"instance-cap\",\"model\":\"mimo/mimo-v2.5\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}")
+            case "/api/v1/agent-runs":
+                return .text(status: 200, body: "{\"runId\":\"run-cap\"}")
+            case "/api/v1/chat/completions":
+                recorder.record(String(decoding: request.body, as: UTF8.self))
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"\(longText)\"}}]}\n\n"
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: ["Content-Type": "text/event-stream", "Connection": "close"],
+                    body: AsyncThrowingStream { continuation in
+                        continuation.yield(Data(chunk.utf8))
+                        continuation.yield(Data("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".utf8))
+                        continuation.yield(Data("data: [DONE]\n\n".utf8))
+                        continuation.finish()
+                    }
+                )
+            default:
+                return .text(status: 404, body: "{}")
+            }
+        }
+        upstream.start()
+        defer { upstream.stop() }
+
+        let local = LocalHTTPServer(port: 19081)
+        let service = FreebuffService(server: local, upstreamBaseURL: URL(string: "http://127.0.0.1:19080")!)
+        service.installHTTPHandler()
+        await service.configure(apiKey: "mock-key", tokens: ["mock-token-123456"])
+        await service.startLocalServer()
+        defer { Task { await service.stopLocalServer() } }
+        try await Task.sleep(for: .milliseconds(100))
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19081/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        // max_tokens = 20 → 本地预算 80 字符；不带 tools。
+        request.httpBody = Data("{\"model\":\"mimo/mimo-v2.5\",\"stream\":false,\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        // max_tokens 不上游透传（风控），由本地预算截断。
+        #expect(!recorder.bodies[0].contains("max_tokens"))
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let message = (object?["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
+        let content = message?["content"] as? String ?? ""
+        #expect(content.count <= 80)
+        #expect(content == String(content.prefix(80)))
+        #expect(content.hasPrefix("ABCD"))
+    }
+
+    /// 无 tools 的流式请求在本地预算耗尽时补 finish_reason=length 并以 [DONE] 收尾。
+    @Test
+    func maxTokensWithoutToolsCapsStreamingOutputWithLengthFinish() async throws {
+        let upstream = LocalHTTPServer(port: 19082)
+        upstream.requestHandler = { request in
+            switch request.path {
+            case "/api/v1/freebuff/session":
+                return .text(status: 200, body: "{\"status\":\"active\",\"instanceId\":\"instance-cap2\",\"model\":\"mimo/mimo-v2.5\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}")
+            case "/api/v1/agent-runs":
+                return .text(status: 200, body: "{\"runId\":\"run-cap2\"}")
+            case "/api/v1/chat/completions":
+                let first = String(repeating: "A", count: 30)
+                let second = String(repeating: "B", count: 30)
+                let chunks = [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"\(first)\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"\(second)\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ]
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: ["Content-Type": "text/event-stream", "Connection": "close"],
+                    body: AsyncThrowingStream { continuation in
+                        for chunk in chunks { continuation.yield(Data(chunk.utf8)) }
+                        continuation.finish()
+                    }
+                )
+            default:
+                return .text(status: 404, body: "{}")
+            }
+        }
+        upstream.start()
+        defer { upstream.stop() }
+
+        let local = LocalHTTPServer(port: 19083)
+        let service = FreebuffService(server: local, upstreamBaseURL: URL(string: "http://127.0.0.1:19082")!)
+        service.installHTTPHandler()
+        await service.configure(apiKey: "mock-key", tokens: ["mock-token-123456"])
+        await service.startLocalServer()
+        defer { Task { await service.stopLocalServer() } }
+        try await Task.sleep(for: .milliseconds(100))
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19083/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        // max_tokens = 10 → 本地预算 40 字符：首 chunk 30 A 全过，次 chunk 只放行 10 B。
+        request.httpBody = Data("{\"model\":\"mimo/mimo-v2.5\",\"stream\":true,\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(text.contains("[DONE]"))
+        #expect(text.contains("\"finish_reason\":\"length\""))
+        // 30 个 A 全过 + 次 chunk 只放行 10 个 B（上游第二段 30 B 被截断丢弃）。
+        #expect(text.filter { $0 == "A" }.count == 30)
+        #expect(text.filter { $0 == "B" }.count == 10)
+        #expect(!text.contains(String(repeating: "B", count: 30)))
+    }
+
+    @Test
+    func anthropicToolResultAndThinkingMessagesUseAcceptedContentShapes() async throws {
+        // 回归：上游 OpenAI 兼容层拒绝 content=null 的 user 消息
+        // （“content should be a string or a list”）与仅有忽略块的 assistant
+        // 消息（“content or tool_calls must be set”）。仅含 tool_result 的 user
+        // 消息必须跳过包装，thinking-only assistant 消息 content 用空串占位。
+        let upstream = LocalHTTPServer(port: 19100)
+        upstream.requestHandler = { request in
+            switch request.path {
+            case "/api/v1/freebuff/session":
+                return .text(status: 200, body: "{\"status\":\"active\",\"instanceId\":\"instance-shape\",\"model\":\"deepseek/deepseek-v4-flash\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}")
+            case "/api/v1/agent-runs":
+                return .text(status: 200, body: "{\"runId\":\"run-shape\"}")
+            case "/api/v1/chat/completions":
+                guard let payload = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+                      let messages = payload["messages"] as? [[String: Any]]
+                else {
+                    return .text(status: 404, body: "{\"error\":\"missing messages\"}")
+                }
+                // 1) 仅含 tool_result 的 user 消息不得生成 content=null 的包装消息。
+                let hasNullUserContent = messages.contains { message in
+                    message["role"] as? String == "user" && message["content"] is NSNull
+                }
+                guard !hasNullUserContent else {
+                    return .text(status: 404, body: "{\"error\":\"user message with null content\"}")
+                }
+                // 2) 仅有 thinking 块的 assistant 消息 content 应为空串（null 会被上游拒绝）。
+                let thinkingAssistant = messages.contains { message in
+                    message["role"] as? String == "assistant" && (message["content"] as? String) == ""
+                }
+                guard thinkingAssistant else {
+                    return .text(status: 404, body: "{\"error\":\"missing thinking assistant placeholder\"}")
+                }
+                // 3) tool_result 应转换为独立的 role=tool 消息。
+                let toolMessages = messages.filter { $0["role"] as? String == "tool" }
+                guard toolMessages.count == 1, toolMessages[0]["tool_call_id"] as? String == "call_1" else {
+                    return .text(status: 404, body: "{\"error\":\"missing tool message\"}")
+                }
+                // 4) assistant 的 tool_calls 保持标准形状（content null + tool_calls）。
+                let assistantToolCall = messages.contains { message in
+                    message["role"] as? String == "assistant"
+                        && message["content"] is NSNull
+                        && (message["tool_calls"] as? [[String: Any]])?.isEmpty == false
+                }
+                guard assistantToolCall else {
+                    return .text(status: 404, body: "{\"error\":\"missing assistant tool_calls message\"}")
+                }
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"shape ok\"}}]}\n\n"
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: ["Content-Type": "text/event-stream", "Connection": "close"],
+                    body: AsyncThrowingStream { continuation in
+                        continuation.yield(Data(chunk.utf8))
+                        continuation.yield(Data("data: [DONE]\n\n".utf8))
+                        continuation.finish()
+                    }
+                )
+            default:
+                return .text(status: 404, body: "{}")
+            }
+        }
+        upstream.start()
+        defer { upstream.stop() }
+
+        let local = LocalHTTPServer(port: 19101)
+        let service = FreebuffService(server: local, upstreamBaseURL: URL(string: "http://127.0.0.1:19100")!)
+        service.installHTTPHandler()
+        await service.configure(apiKey: "mock-key", tokens: ["mock-token-123456"])
+        await service.startLocalServer()
+        defer { Task { await service.stopLocalServer() } }
+        try await Task.sleep(for: .milliseconds(100))
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19101/v1/messages")!)
+        request.httpMethod = "POST"
+        let body = """
+        {"model":"deepseek/deepseek-v4-flash","max_tokens":100,"messages":[
+          {"role":"user","content":"first ask"},
+          {"role":"assistant","content":[{"type":"thinking","thinking":"think step"}]},
+          {"role":"user","content":"use the tool"},
+          {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"swift"}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"result"}]}
+        ]}
+        """
+        request.httpBody = Data(body.utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer mock-key", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(text.contains("shape ok"))
     }
 }

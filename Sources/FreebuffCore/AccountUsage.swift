@@ -75,6 +75,10 @@ public actor AccountUsageTracker {
     private let dateProvider: DateProvider
     private var date: String
     private var ledger: [String: AccountUsageCounters]
+    /// 尚未落盘的流式出站字节（节流：达到阈值或 flush 才写 UserDefaults）。
+    private var pendingPersistBytes: Int64 = 0
+    /// 流式字节记账的落盘阈值：长流不必每个 chunk 都写一次持久层。
+    private static let persistFlushThreshold: Int64 = 64 * 1024
 
     public init(
         defaults: TunnelUsageDefaults = TunnelUsageDefaults(),
@@ -120,7 +124,18 @@ public actor AccountUsageTracker {
             bytesIn: current.bytesIn,
             bytesOut: current.bytesOut + max(0, bytes)
         )
+        pendingPersistBytes += max(0, bytes)
+        if pendingPersistBytes >= Self.persistFlushThreshold {
+            persist()
+            pendingPersistBytes = 0
+        }
+    }
+
+    /// 把尚未落盘的流式记账写入持久层（流消费结束/中断时调用）。
+    public func flush() {
+        guard pendingPersistBytes > 0 else { return }
         persist()
+        pendingPersistBytes = 0
     }
 
     /// Wraps a response stream so every emitted chunk is counted for `token`.
@@ -132,8 +147,11 @@ public actor AccountUsageTracker {
                         await self.recordBytesOut(token: token, bytes: Int64(chunk.count))
                         continuation.yield(chunk)
                     }
+                    await self.flush()
                     continuation.finish()
                 } catch {
+                    // 流被取消/中断也要把已累计的字节落盘，避免长流丢失整段记账。
+                    await self.flush()
                     continuation.finish(throwing: error)
                 }
             }
@@ -157,6 +175,7 @@ public actor AccountUsageTracker {
         guard currentDate != date else { return }
         date = currentDate
         ledger = [:]
+        pendingPersistBytes = 0
         persist()
     }
 

@@ -4,6 +4,13 @@ import Observation
 import UniformTypeIdentifiers
 import FreebuffCore
 
+/// 全局提示的语义类别，决定横幅配色（信息 / 成功 / 失败）。
+enum NoticeTone: Equatable {
+    case info
+    case success
+    case error
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -12,6 +19,7 @@ final class AppModel {
         case guide
         case models
         case accounts
+        case egress
         case settings
     }
 
@@ -45,7 +53,32 @@ final class AppModel {
     var activeSessions: [ActiveSessionInfo] = []
     var accountUsage: [AccountUsageEntry] = []
     var premiumQuotas: [FreebuffCore.PremiumQuota] = []
+    var isRefreshingQuotas = false
+    /// 全局上游并发上限（1–4，默认 2；1 = 全局串行，免费档最稳）。
+    /// 注意：didSet 内绝不能自赋值（会再次触发 didSet → 无限递归栈溢出）；
+    /// 范围由 Stepper 的 1...4 与 init 恢复时钳制，服务端 UpstreamGate 另有钳制。
+    var maxUpstreamConcurrency = 2 {
+        didSet {
+            UserDefaults.standard.set(maxUpstreamConcurrency, forKey: "svc.maxUpstreamConcurrency")
+            Task { await service.setMaxUpstreamConcurrency(maxUpstreamConcurrency) }
+        }
+    }
+    /// 请求未指定思考档位时的全局默认值（nil = 跟随上游）。
+    var defaultReasoningEffort: String? {
+        didSet {
+            if let v = defaultReasoningEffort {
+                UserDefaults.standard.set(v, forKey: "svc.defaultReasoningEffort")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "svc.defaultReasoningEffort")
+            }
+            Task { [v = defaultReasoningEffort] in await service.setDefaultReasoningEffort(v) }
+        }
+    }
     var notice = ""
+    /// 全局提示的语义类别（配合 notice 决定横幅配色）。
+    var noticeTone: NoticeTone = .info
+    /// 每次设置提示自增的序号：同文案连续提示时也强制重显（onChange 以它作键）。
+    var noticeVersion = 0
     /// Set when the stored local API key was found to be a Freebuff authToken
     /// (or missing/default) and rotated automatically; used to surface a
     /// "update your clients" banner in the guide and settings.
@@ -118,7 +151,11 @@ final class AppModel {
             key = Self.generateAPIKey()
             try? keychain.save(key, account: "api-key")
             apiKeyWasAutoRotated = true
+            // init 阶段不能调用 self 方法或读属性（其余成员尚未就绪），
+            // 直接赋值属性；noticeVersion 用赋值而非自增。
             notice = "检测到本地 API Key 与 authToken 相同，已自动更换为新的随机 Key"
+            noticeTone = .info
+            noticeVersion = 1
         }
         apiKey = key
 
@@ -138,6 +175,11 @@ final class AppModel {
 
         let server = LocalHTTPServer(host: "127.0.0.1", port: 8877)
         service = FreebuffService(server: server)
+        // 恢复请求策略（下发在 init 末尾、全部成员就绪后）：并发上限 1–4
+        // （默认 2），默认思考档跟随上游。
+        let storedConcurrency = UserDefaults.standard.integer(forKey: "svc.maxUpstreamConcurrency")
+        maxUpstreamConcurrency = storedConcurrency == 0 ? 2 : min(max(1, storedConcurrency), 4)
+        defaultReasoningEffort = UserDefaults.standard.string(forKey: "svc.defaultReasoningEffort")
         tunnelManager = TunnelManager()
         service.installHTTPHandler()
         server.stateHandler = { [weak self] state in
@@ -161,6 +203,34 @@ final class AppModel {
                 }
             }
         }
+        // 请求策略下发（全部成员就绪后）：并发上限与默认思考档。
+        Task {
+            await service.setMaxUpstreamConcurrency(maxUpstreamConcurrency)
+            await service.setDefaultReasoningEffort(defaultReasoningEffort)
+        }
+        // 菜单栏常驻实时速度采样（独立于可见性门控的共享轮询）。
+        startSpeedSampler()
+    }
+
+    /// 实时吞吐速度（字节/秒），由菜单栏常驻采样 Task 每秒更新，
+    /// 驱动菜单栏标签上的“实时速度”展示。
+    var realtimeBytesPerSecond: Double = 0
+
+    /// 菜单栏标签文字：当前模型名 + 实时速度。
+    var menuBarStatusText: String {
+        let name = ModelCatalog.local.first { $0.id == selectedModel }?.displayName ?? selectedModel
+        return "\(name) · \(Self.formatSpeed(realtimeBytesPerSecond))"
+    }
+
+    /// 把字节/秒格式化成可读的速度文本（B/s、KB/s、MB/s）。
+    static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        if bytesPerSecond >= 1_048_576 {
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_048_576)
+        }
+        if bytesPerSecond >= 1_024 {
+            return String(format: "%.0f KB/s", bytesPerSecond / 1_024)
+        }
+        return String(format: "%.0f B/s", bytesPerSecond)
     }
 
     var isServerRunning: Bool { serverState == .running }
@@ -213,7 +283,7 @@ final class AppModel {
 
     func startTunnel() {
         guard apiKeyIsStrong else {
-            notice = "开启公网前，请先在设置页设置 ≥16 位的随机 API Key（不要使用默认 key）"
+            showError("开启公网前，请先在设置页设置 ≥16 位的随机 API Key（不要使用默认 key）")
             route = .settings
             return
         }
@@ -222,26 +292,26 @@ final class AppModel {
             let name = tunnelNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let hostname = tunnelHostnameInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !name.isEmpty else {
-                notice = "请先填写隧道名称"
+                showError("请先填写隧道名称")
                 return
             }
             guard !hostname.isEmpty, hostname.contains("."), !hostname.contains(" ") else {
-                notice = "请填写有效的固定域名（例如 api.example.com）"
+                showError("请填写有效的固定域名（例如 api.example.com）")
                 return
             }
             UserDefaults.standard.set(name, forKey: "tunnel.namedName")
             UserDefaults.standard.set(hostname, forKey: "tunnel.namedHostname")
             tunnelManager.start(targetPort: 8877, mode: .named(name: name, hostname: hostname))
-            notice = "正在建立固定域名隧道…"
+            showInfo("正在建立固定域名隧道…")
         } else {
             tunnelManager.start(targetPort: 8877, mode: .quick)
-            notice = "正在建立公网隧道…"
+            showInfo("正在建立公网隧道…")
         }
     }
 
     func stopTunnel() {
         tunnelManager.stop()
-        notice = "公网隧道已关闭"
+        showSuccess("公网隧道已关闭")
     }
 
     func refreshTunnelUsage() async {
@@ -263,7 +333,7 @@ final class AppModel {
 
     func loginCloudflare() {
         tunnelManager.loginToCloudflare()
-        notice = "已在浏览器打开 Cloudflare 授权页，完成授权后回到应用再次开启隧道"
+        showInfo("已在浏览器打开 Cloudflare 授权页，完成授权后回到应用再次开启隧道")
     }
 
     func openAccessDashboard() {
@@ -291,7 +361,7 @@ final class AppModel {
 
     func installCloudflared() {
         tunnelManager.installViaBrew()
-        notice = "正在安装 cloudflared（可能需要几分钟）…"
+        showInfo("正在安装 cloudflared（可能需要几分钟）…")
     }
 
     private func setPublicGate(_ enabled: Bool) {
@@ -304,11 +374,11 @@ final class AppModel {
     func saveCredentials() -> Bool {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
-            notice = "本地 API Key 不能为空"
+            showError("本地 API Key 不能为空")
             return false
         }
         guard !tokens.contains(key) else {
-            notice = "本地 API Key 不能与 Freebuff authToken 相同，请改用自定义 Key"
+            showError("本地 API Key 不能与 Freebuff authToken 相同，请改用自定义 Key")
             return false
         }
         do {
@@ -319,9 +389,9 @@ final class AppModel {
                 try keychain.saveTokens(tokens)
             }
             apiKeyWasAutoRotated = false
-            notice = "凭据已保存到 macOS Keychain"
+            showSuccess("凭据已保存到 macOS Keychain")
         } catch {
-            notice = error.localizedDescription
+            showError(error.localizedDescription)
             return false
         }
         Task { await syncToService() }
@@ -333,8 +403,28 @@ final class AppModel {
     func regenerateAPIKey() {
         apiKey = Self.generateAPIKey()
         if saveCredentials() {
-            notice = "已重新生成 API Key，请同步更新客户端配置"
+            showSuccess("已重新生成 API Key，请同步更新客户端配置")
         }
+    }
+
+    // MARK: - 提示（带语义类别，驱动横幅配色）
+
+    func showInfo(_ message: String) {
+        notice = message
+        noticeTone = .info
+        noticeVersion += 1
+    }
+
+    func showSuccess(_ message: String) {
+        notice = message
+        noticeTone = .success
+        noticeVersion += 1
+    }
+
+    func showError(_ message: String) {
+        notice = message
+        noticeTone = .error
+        noticeVersion += 1
     }
 
     // MARK: - 一键配置 CLI 客户端
@@ -348,9 +438,10 @@ final class AppModel {
         configWriter.claudeSettingsContent(apiKey: apiKey, model: claudeModel, smallFastModel: claudeSmallFastModel)
     }
 
-    /// The exact `~/.codex/config.toml` content the one-click button writes.
-    var codexConfigSnippet: String {
-        configWriter.codexConfigContent(apiKey: apiKey, model: codexModel, smallFastModel: codexSmallFastModel)
+    /// The exact `~/.codex/freebuff.config.toml` overlay (`codex -p freebuff`).
+    var codexProfilePath: String { configWriter.codexProfilePath }
+    var codexProfileSnippet: String {
+        configWriter.codexProfileContent(apiKey: apiKey, model: codexModel, smallFastModel: codexSmallFastModel)
     }
 
     /// The exact `~/.codex/auth.json` content the one-click button writes.
@@ -382,11 +473,11 @@ final class AppModel {
     func configureClaudeCode() -> String {
         do {
             let message = try configWriter.writeClaudeSettings(apiKey: apiKey, model: claudeModel, smallFastModel: claudeSmallFastModel)
-            notice = message
+            showSuccess(message)
             return message
         } catch {
             let message = "配置 Claude Code 失败：\(error.localizedDescription)"
-            notice = message
+            showError(message)
             return message
         }
     }
@@ -396,11 +487,11 @@ final class AppModel {
     func configureCodex() -> String {
         do {
             let message = try configWriter.writeCodexConfig(apiKey: apiKey, model: codexModel, smallFastModel: codexSmallFastModel)
-            notice = message
+            showSuccess(message)
             return message
         } catch {
             let message = "配置 Codex 失败：\(error.localizedDescription)"
-            notice = message
+            showError(message)
             return message
         }
     }
@@ -411,11 +502,11 @@ final class AppModel {
     func configurePi() -> String {
         do {
             let message = try configWriter.writePiConfig(apiKey: apiKey, model: piModel, models: ModelCatalog.sortedByGroup())
-            notice = message
+            showSuccess(message)
             return message
         } catch {
             let message = "配置 Pi 失败：\(error.localizedDescription)"
-            notice = message
+            showError(message)
             return message
         }
     }
@@ -427,7 +518,7 @@ final class AppModel {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.count > 8 }
         guard !parsed.isEmpty else {
-            notice = "没有找到有效 authToken"
+            showError("没有找到有效 authToken")
             return
         }
         var seen = Set(tokens)
@@ -439,9 +530,9 @@ final class AppModel {
         tokenInput = ""
         do {
             try keychain.saveTokens(tokens)
-            notice = "已添加 \(added) 个账号（共 \(tokens.count) 个）"
+            showSuccess("已添加 \(added) 个账号（共 \(tokens.count) 个）")
         } catch {
-            notice = error.localizedDescription
+            showError(error.localizedDescription)
         }
         Task { await syncToService() }
     }
@@ -455,9 +546,9 @@ final class AppModel {
             } else {
                 try keychain.saveTokens(tokens)
             }
-            notice = "已移除账号 \(AccountPool.maskedID(for: removed))"
+            showSuccess("已移除账号 \(AccountPool.maskedID(for: removed))")
         } catch {
-            notice = error.localizedDescription
+            showError(error.localizedDescription)
         }
         // 必须同步服务端账号池：否则被删账号仍参与轮询，综述计数也不会更新
         // （对齐 workers：每次请求都重新 parseAccounts，删除即时生效）。
@@ -468,15 +559,25 @@ final class AppModel {
         tokens.removeAll()
         do {
             try keychain.delete(account: "auth-token")
-            notice = "已清空全部账号"
+            showSuccess("已清空全部账号")
         } catch {
-            notice = error.localizedDescription
+            showError(error.localizedDescription)
         }
         Task { await syncToService() }
     }
 
     func refreshAccounts() {
         Task { await refreshAccountState() }
+    }
+
+    /// 按号主动刷新 premium 额度（只读 /api/v1/usage，不消耗额度；防重入）。
+    func refreshPremiumQuotas() {
+        guard !isRefreshingQuotas else { return }
+        isRefreshingQuotas = true
+        Task {
+            premiumQuotas = await service.refreshPremiumQuotas()
+            isRefreshingQuotas = false
+        }
     }
 
     // MARK: - 模型目录刷新（对齐 workers 动态模型注册表）
@@ -491,7 +592,7 @@ final class AppModel {
     var catalogRefreshInterval: Duration {
         var attempts = Self.catalogPollBaseSeconds
         let factor = min(catalogRefreshFailures, 3)
-        for step in 0..<factor { attempts *= 2 }
+        for _ in 0..<factor { attempts *= 2 }
         return .seconds(min(attempts, Self.catalogPollMaxBackoff))
     }
 
@@ -516,12 +617,12 @@ final class AppModel {
             guard manual else { return }
             let unlimited = models.filter { $0.group == "unlimited" }.count
             let premium = models.count - unlimited
-            notice = "已同步 freebuff CLI 模型分组：Unlimited \(unlimited) 个 · Premium \(premium) 个"
+            showSuccess("已同步 freebuff CLI 模型分组：Unlimited \(unlimited) 个 · Premium \(premium) 个")
         } catch {
             modelCatalogState = .failed(error.localizedDescription)
             catalogRefreshFailures += 1
             if manual {
-                notice = "模型分组同步失败：\(error.localizedDescription)（继续使用当前目录）"
+                showError("模型分组同步失败：\(error.localizedDescription)（继续使用当前目录）")
             }
         }
     }
@@ -541,9 +642,9 @@ final class AppModel {
             try keychain.addTokens(imported)
             tokens = try keychain.readTokens()
             tokenInput = ""
-            notice = "已导入并合并 \(imported.count) 个账号（共 \(tokens.count) 个）"
+            showSuccess("已导入并合并 \(imported.count) 个账号（共 \(tokens.count) 个）")
         } catch {
-            notice = "凭据导入失败：\(error.localizedDescription)"
+            showError("凭据导入失败：\(error.localizedDescription)")
         }
         Task { await syncToService() }
     }
@@ -583,5 +684,93 @@ final class AppModel {
     private func refreshAccountUsageState() async {
         accountUsage = await service.accountUsageSnapshot()
         premiumQuotas = await service.premiumQuotaSnapshot()
+    }
+
+    // MARK: - 共享轮询（AppModel 单一驱动）
+
+    /// 主窗口与菜单栏按“界面可见”引用计数共享一个轮询 Task：任一界面可见时
+    /// 保持运行，全部关闭即停止。页面不再各自维护 while 循环，同一份数据不会
+    /// 被主窗口 + 菜单栏多路重复拉取。
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var pollHolders = 0
+    /// 上次模型目录轮询尝试时间（成功/失败都记录，驱动 6h / 失败翻倍退避）。
+    @ObservationIgnored private var lastCatalogPollAt = Date.distantPast
+
+    // MARK: - 菜单栏实时速度采样
+
+    /// 菜单栏常驻的实时吞吐采样 Task：独立于共享轮询（共享轮询只在前台
+    /// 窗口/弹层可见时运行），保证菜单栏标签上的速度始终在更新。
+    @ObservationIgnored private var speedSamplerTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSampledTotalBytes: Int64 = 0
+    @ObservationIgnored private var lastSampledAt = Date.distantPast
+
+    /// 启动常驻采样：每 1s 拉一次本地用量账本，用总字节增量算瞬时速度。
+    /// 本地读取（无网络），频率低，对 CPU/内存影响可忽略。
+    private func startSpeedSampler() {
+        guard speedSamplerTask == nil else { return }
+        speedSamplerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let usage = await self.service.accountUsageSnapshot()
+                let total = usage.reduce(Int64(0)) { $0 + $1.totalBytes }
+                let now = Date()
+                let dt = now.timeIntervalSince(self.lastSampledAt)
+                if self.lastSampledAt != .distantPast, dt > 0 {
+                    let delta = total - self.lastSampledTotalBytes
+                    self.realtimeBytesPerSecond = delta > 0 ? Double(delta) / dt : 0
+                }
+                self.lastSampledTotalBytes = total
+                self.lastSampledAt = now
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    /// 界面可见时调用（幂等）：引用计数 +1，首个持有者启动共享轮询。
+    func startPolling() {
+        pollHolders += 1
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            // 启动即先刷一轮，让刚打开的界面立即拿到新鲜数据。
+            await self.refreshAccountsNow()
+            await self.refreshActiveSessions()
+            await self.refreshTunnelUsage()
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                tick += 1
+                // 账号/用量与会话 3s、隧道 2s；模型目录 30s 检查一次是否到期。
+                if tick % 3 == 0 {
+                    await self.refreshAccountsNow()
+                    await self.refreshActiveSessions()
+                }
+                if tick % 2 == 0 {
+                    await self.refreshTunnelUsage()
+                }
+                if tick % 30 == 0 {
+                    await self.pollModelCatalogIfDue()
+                }
+            }
+        }
+    }
+
+    /// 界面关闭时调用：引用计数归零才真正停止共享轮询。
+    func stopPolling() {
+        pollHolders = max(0, pollHolders - 1)
+        if pollHolders == 0 {
+            pollTask?.cancel()
+            pollTask = nil
+        }
+    }
+
+    /// 模型目录轮询（带退避节流）：目录过期且距上次尝试已超过
+    /// catalogRefreshInterval（成功 6h、失败翻倍）才真正拉取。
+    func pollModelCatalogIfDue() async {
+        guard modelCatalogIsStale else { return }
+        let intervalSeconds = catalogRefreshInterval.components.seconds
+        guard Date().timeIntervalSince(lastCatalogPollAt) >= TimeInterval(intervalSeconds) else { return }
+        lastCatalogPollAt = Date()
+        await pollModelCatalog()
     }
 }
