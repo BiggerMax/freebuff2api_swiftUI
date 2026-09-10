@@ -85,7 +85,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 self.send(Self.errorResponse(status: 413, message: "request_too_large", preview: combined), on: connection)
                 return
             }
-            if let request = self.parseRequest(combined) {
+            if let request = self.parseRequest(combined, peerAddress: Self.peerAddress(from: connection)) {
                 Task {
                     let handler = self.requestHandler
                     let response = await (handler?(request) ?? self.defaultResponse(for: request))
@@ -99,7 +99,29 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
     }
 
-    func parseRequest(_ data: Data) -> LocalHTTPRequest? {
+    /// 连接的远端端点（已接受的 TCP 连接 = 客户端地址）。
+    static func peerAddress(from connection: NWConnection) -> String? {
+        if case .hostPort(let host, _) = connection.endpoint {
+            switch host {
+            case .ipv4(let addr): return "\(addr)"
+            case .ipv6(let addr): return "\(addr)"
+            case .name(let name, _): return name
+            @unknown default: return nil
+            }
+        }
+        return nil
+    }
+
+    /// 回环地址判定（含 IPv4-mapped IPv6 形式）。
+    static func isLoopbackAddress(_ address: String?) -> Bool {
+        guard let address else { return false }
+        switch address {
+        case "127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "localhost": return true
+        default: return false
+        }
+    }
+
+    func parseRequest(_ data: Data, peerAddress: String? = nil) -> LocalHTTPRequest? {
         let separator = Data("\r\n\r\n".utf8)
         guard let headerRange = data.range(of: separator) else { return nil }
         let headerData = data.subdata(in: data.startIndex..<headerRange.lowerBound)
@@ -125,14 +147,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
         if (headers["transfer-encoding"] ?? "").lowercased().contains("chunked") {
             let remaining = data.subdata(in: bodyStart..<data.endIndex)
             guard let body = parseChunkedBody(remaining) else { return nil }
-            return LocalHTTPRequest(method: requestParts[0], path: path, headers: headers, body: body)
+            return LocalHTTPRequest(method: requestParts[0], path: path, headers: headers, body: body, peerAddress: peerAddress)
         }
 
         let contentLength = Int(headers["content-length"] ?? "0") ?? 0
         guard contentLength >= 0, contentLength <= maximumRequestBytes else { return nil }
         guard data.count >= bodyStart + contentLength else { return nil }
         let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
-        return LocalHTTPRequest(method: requestParts[0], path: path, headers: headers, body: body)
+        return LocalHTTPRequest(method: requestParts[0], path: path, headers: headers, body: body, peerAddress: peerAddress)
     }
 
     /// Decodes a `Transfer-Encoding: chunked` request body. Returns nil when the
@@ -170,12 +192,17 @@ public final class LocalHTTPServer: @unchecked Sendable {
     }
 
     private static func errorResponse(status: Int, message: String, preview: Data) -> LocalHTTPResponse {
-        let previewText = String(decoding: preview.prefix(200), as: UTF8.self)
-        let escaped = previewText
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\n", with: "\\n")
+        // 只取 body 区（去掉请求头），且用完整 JSON 转义（覆盖全部控制符），
+        // 避免把原始请求字节（可能含任意控制字符）塞进 JSON 造成客户端解析崩溃。
+        let separator = Data("\r\n\r\n".utf8)
+        let bodyData: Data
+        if let headerRange = preview.range(of: separator) {
+            bodyData = preview.subdata(in: headerRange.upperBound..<preview.endIndex)
+        } else {
+            bodyData = preview
+        }
+        let previewText = String(decoding: bodyData.prefix(200), as: UTF8.self)
+        let escaped = FreebuffService.escapeJSON(previewText)
         return .text(status: status, body: "{\"error\":{\"message\":\"\(message)\",\"preview\":\"\(escaped)\"}}")
     }
 
@@ -204,7 +231,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 guard let self else { connection.cancel(); return }
                 do {
                     for try await chunk in response.body {
-                        await self.sendChunk(chunk, on: connection)
+                        try await self.sendChunk(chunk, on: connection)
                     }
                 } catch {
                     // 客户端断开或上游流取消时，直接关闭连接。
@@ -214,10 +241,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
         })
     }
 
-    private func sendChunk(_ data: Data, on connection: NWConnection) async {
-        await withCheckedContinuation { continuation in
-            connection.send(content: data, completion: .contentProcessed { _ in
-                continuation.resume()
+    private func sendChunk(_ data: Data, on connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
             })
         }
     }

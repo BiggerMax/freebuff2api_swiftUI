@@ -58,6 +58,23 @@ public struct ModelDescriptor: Identifiable, Codable, Hashable, Sendable {
         "\(displayName ?? id) · \(groupLabel)"
     }
 
+    /// 状态栏/菜单栏用的模型简称：剔除 displayName 里的版本号/日期 token（含数字的
+    /// 片段），保留家族名——如 “DeepSeek V4 Flash 07/31” → “DeepSeek Flash”、
+    /// “GPT-5.6 Luna” → “Luna”。displayName 缺失时退回模型 ID 末段并在连字符处断词
+    /// （“deepseek/deepseek-v4-flash” → “deepseek flash”）。
+    public var shortName: String {
+        let base = displayName ?? Self.tailOfID(id)
+        let tokens = base.split(separator: " ").map(String.init)
+        let kept = tokens.filter { !$0.contains(where: \.isNumber) }
+        return kept.isEmpty ? (tokens.first ?? base) : kept.joined(separator: " ")
+    }
+
+    /// 取模型 ID 的末段并把连字符转空格（“deepseek/deepseek-v4-flash” → “deepseek v4 flash”）。
+    private static func tailOfID(_ id: String) -> String {
+        let tail = id.split(separator: "/").last.map(String.init) ?? id
+        return tail.replacingOccurrences(of: "-", with: " ")
+    }
+
     /// Reasoning effort rungs this model accepts (empty = unrestricted).
     public var reasoningEfforts: [String] {
         ModelCatalog.reasoningEfforts[id] ?? []
@@ -83,33 +100,55 @@ public enum ModelCatalog {
 
     /// 官方暂停/不可用模型（机制对齐 workers PAUSED_MODELS）：出现在此名单的
     /// 模型不进入 /v1/models，请求时显式返回 unsupported_model。
-    /// - stealth/ox-alpha：2026-08-27 从 free mode 撤回（免费期结束）；
-    /// - minimax/minimax-m3：2026-08-20 下架（成本原因）；
-    /// - deepseek/deepseek-v4-pro：2026-08-26 下架（由 GLM 5.3 Flash 接替）。
-    /// 三者均为暂停而非删除——已保存过这些选择的客户端仍会请求，这里让请求
-    /// 显式拒绝而不是静默失败。动态目录刷新后由 FREEBUFF_PAUSED_FREE_MODEL_IDS
-    /// 兜底。若官方再次下架/恢复某模型，把它的 id 加回/移出即可。
+    /// 与官方 `FREEBUFF_PAUSED_FREE_MODEL_IDS`（2026-09-10，5 条）一致：
+    /// - meta/muse-spark-1.3-contributor：2026-09-07 撤回（404 model_not_found）；
+    /// - minimax/minimax-m3：2026-08-20 从 free mode 全量撤回（成本）；
+    /// - deepseek/deepseek-v4-pro：2026-08-26 撤回（成本）；
+    /// - stealth/ox-alpha：2026-08-27 撤回（免费期结束）；
+    /// - z-ai/glm-5.2：仅邀请解锁的推介行，已暂停。
+    /// 注意：deepseek/deepseek-v4-flash **不在**此列——它是 `off_peak_only`
+    /// （高峰限流，官方也仍列在 CLI 选择器里），由上游 428/429 触发降级，
+    /// 而不是从列表里抹掉。动态目录刷新后由 FREEBUFF_PAUSED_FREE_MODEL_IDS 兜底。
+    /// 若官方再次下架/恢复某模型，把它的 id 加回/移出即可。
     public static let pausedModels: Set<String> = [
-        "stealth/ox-alpha",
+        "meta/muse-spark-1.3-contributor",
         "minimax/minimax-m3",
         "deepseek/deepseek-v4-pro",
+        "stealth/ox-alpha",
+        "z-ai/glm-5.2",
     ]
 
     public static func isPaused(_ id: String) -> Bool { pausedModels.contains(id) }
 
-    /// Hand-maintained baseline catalog (ids, agent mapping, tiers), 对齐
-    /// freebuff CLI 选择器（FREEBUFF_MODELS，2026-08-30 口径）：
-    /// - Unlimited（无限额度）：GLM 5.3 Flash / MiMo 2.5 / DeepSeek V4 Flash 07/31；
-    /// - Premium（每日 Premium 池）：GPT-5.6 Luna / Solar Pro 4。
-    /// 顺序对齐官方选择器（GLM 5.3 Flash 为官方默认首选行）。
-    /// The effective catalog is always this baseline; the model center only
-    /// shows these verified models.
+    /// 高峰贵窗口内的缺省模型：若缺省值本身是贵价行（DeepSeek 系，或服务端
+    /// `peak.modelIds` 里的行），换成目录里第一个非贵价且未暂停的行——省 Freebucks。
+    ///
+    /// 只在“我们自己选模型”的场合生效（请求未指定 model、Anthropic 未知模型
+    /// 兜底），**绝不替换调用方显式指定的模型**。开关关闭或不在窗口内时原样返回。
+    public static func effectiveDefaultModel(peak: PeakStatus) -> String {
+        guard peak.shouldAvoid(defaultModelID) else { return defaultModelID }
+        return firstNonPeakModel(peak: peak) ?? defaultModelID
+    }
+
+    /// 目录里第一个非贵价、未暂停的模型（顺序即内置/官方选择器顺序，
+    /// GLM 5.3 Flash 打头 —— unmetered，最省）。
+    public static func firstNonPeakModel(peak: PeakStatus) -> String? {
+        local.first { !isPaused($0.id) && !peak.shouldAvoid($0.id) }?.id
+    }
+
+    /// 内置目录基线 = 官方**选择器列表** `FREEBUFF_MODELS`（2026-09-10 口径，6 行）。
+    /// ⚠️ 不要用 `SUPPORTED_FREEBUFF_MODELS`（~13）——那是服务端“认得”的全集，
+    /// 含已暂停/下架/仅网页/god-only 的行，**不是**选择器列表。
+    /// 也不是 free-agents.ts 的 root agent 映射表（那是路由映射，不是可选择集）。
+    /// 顺序对齐官方选择器（GLM 5.3 Flash 为默认首行，MiMo 受 UI 开关控制）。
+    /// 实时刷新成功后由 applyRemote 补 displayName / 跟随上游新增。
     public static let builtin: [ModelDescriptor] = [
         .init(id: "z-ai/glm-5.3-flash", agent: "base2-free-glm-5-3-flash", category: "glm", displayName: "GLM 5.3 Flash"),
-        .init(id: "openai/gpt-5.6-luna", agent: "base2-free-luna", category: "premium", displayName: "GPT-5.6 Luna"),
         .init(id: "deepseek/deepseek-v4-flash", agent: "base2-free-deepseek-flash", category: "standard", displayName: "DeepSeek V4 Flash 07/31"),
+        .init(id: "openai/gpt-5.6-luna", agent: "base2-free-luna", category: "premium", displayName: "GPT-5.6 Luna"),
         .init(id: "mimo/mimo-v2.5", agent: "base2-free-mimo", category: "standard", displayName: "MiMo 2.5"),
-        .init(id: "upstage/solar-pro4", agent: "base2-free-solar-pro4", category: "premium", displayName: "Solar Pro 4"),
+        .init(id: "upstage/solar-pro4", agent: "base2-free-solar-pro4", category: "standard", displayName: "Solar Pro 4"),
+        .init(id: "meta/muse-spark-1.2-contributor", agent: "base2-free-muse-spark", category: "premium", displayName: "Muse Spark 1.2"),
     ]
 
     /// The effective catalog: the fetched catalog merged over the built-in

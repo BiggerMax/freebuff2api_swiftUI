@@ -67,6 +67,39 @@ public actor FreebuffService {
     /// 同会话请求在会话闸上排队的最长等待时间（秒）。超时后放弃串行，降级为
     /// 普通轮换（粘性 pin + 同模型 session 复用仍会让请求尽量落在同一账号）。
     var conversationGateTimeout: TimeInterval
+    /// 「避开高峰贵窗口」（省 Freebucks）。
+    ///
+    /// **核心默认关闭**：策略默认值属于产品设置层——App 由 `AppModel.avoidPeakModels`
+    /// （UserDefaults 默认 true）在启动时下发，Node 代理由 env `AVOID_PEAK_MODELS`
+    /// （默认开）决定。核心保持关闭，直接构造 service 的调用方（测试、嵌入式用法）
+    /// 行为与旧版完全一致，不会因为“跑测试时刚好在窗口内”而改变降级链。
+    private var avoidPeakModels = false
+
+    /// 时间源（默认真实时钟）：高峰窗口判定要能被测试固定在某个瞬间，
+    /// 否则整套测试的结果会随运行时刻漂移。
+    private var nowProvider: @Sendable () -> Date = { Date() }
+
+    public func setAvoidPeakModels(_ enabled: Bool) {
+        avoidPeakModels = enabled
+    }
+
+    /// 注入时间源（测试/UI 预览用）。
+    public func setNowProvider(_ provider: @escaping @Sendable () -> Date) {
+        nowProvider = provider
+    }
+
+    /// 供 UI/健康视图同步读取的高峰状态快照。
+    public func peakStatusSnapshot() -> PeakStatus { peakStatus }
+
+    /// 当前高峰状态：本地窗口 + 服务端权威 peak 名单 + 开关。
+    var peakStatus: PeakStatus {
+        PeakStatus(
+            avoidPeakEnabled: avoidPeakModels,
+            at: nowProvider(),
+            observedPeakRows: accountPool.observedPeakRows()
+        )
+    }
+
     /// 单账号当日请求预算（0 = 不限）。超过上限的账号本轮轮换直接跳过，
     /// 控制每个账号的日请求量、摊薄风控特征（默认 1000 次/日）。
     private let accountDailyRequestCap: Int
@@ -356,6 +389,14 @@ public actor FreebuffService {
                 .filter { $0.token == token }
                 .max { $0.lastUsedAt < $1.lastUsedAt }
             let detail = details.first { $0.maskedID == masked }
+            // 新计费：钱包快照（未观测为 nil）。单价表取当前生效单价（含高峰附加费）。
+            let freebucks = accountPool.freebucksSnapshot(for: token)
+            var prices: [String: Double] = [:]
+            if let freebucks {
+                for (model, base) in freebucks.prices {
+                    prices[model] = freebucks.price(for: model) ?? base
+                }
+            }
             return AccountUsageEntry(
                 maskedToken: masked,
                 requestCount: counters.requestCount,
@@ -365,7 +406,12 @@ public actor FreebuffService {
                 expiresAt: session?.expiresAt,
                 isCooling: detail?.isCooling ?? false,
                 coolsUntil: detail?.coolsUntil,
-                lastUsedAt: detail?.lastUsed
+                lastUsedAt: detail?.lastUsed,
+                freebucksBalance: freebucks?.balance,
+                freebucksDailyRemaining: freebucks?.daily?.remaining,
+                planId: freebucks?.planId,
+                freebucksPrices: prices,
+                freebucksQuotaExempt: freebucks?.quotaExempt ?? false
             )
         }
     }
@@ -403,11 +449,19 @@ public actor FreebuffService {
                 return .text(status: 401, body: "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"invalid_request_error\"}}")
             }
             let clientIP = Self.clientIP(from: request)
-            guard await rateLimiter.allow(clientIP) else {
-                if isAnthropicPath(request.path) {
-                    return anthropicError(status: 429, type: "rate_limit_error", message: "Too many requests, please slow down")
+            // 回环直连且无转发头的才是本地客户端（本机 Claude Code/pi 等），不参与
+            // 公网限流；经 cloudflared 隧道来的请求对端也是 127.0.0.1，但自带
+            // CF-Connecting-IP/X-Forwarded-For，仍按真实来源 IP 限流。
+            let isDirectLoopback = LocalHTTPServer.isLoopbackAddress(request.peerAddress)
+                && request.header("cf-connecting-ip") == nil
+                && request.header("x-forwarded-for") == nil
+            if !isDirectLoopback {
+                guard await rateLimiter.allow(clientIP) else {
+                    if isAnthropicPath(request.path) {
+                        return anthropicError(status: 429, type: "rate_limit_error", message: "Too many requests, please slow down")
+                    }
+                    return .text(status: 429, body: "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\"}}")
                 }
-                return .text(status: 429, body: "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\"}}")
             }
         }
         if request.method == "GET", request.path == "/healthz" {
@@ -445,7 +499,7 @@ public actor FreebuffService {
     private func trackedResponse(_ response: LocalHTTPResponse) -> LocalHTTPResponse {
         let tracker = tunnelUsage
         let body = AsyncThrowingStream<Data, Error> { continuation in
-            Task {
+            let task = Task {
                 do {
                     for try await chunk in response.body {
                         await tracker.recordResponse(bytesOut: Int64(chunk.count))
@@ -459,6 +513,8 @@ public actor FreebuffService {
                     continuation.finish(throwing: error)
                 }
             }
+            // 客户端停止消费（断开/提前 break）时取消拉取任务，避免后台继续读上游。
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
         return LocalHTTPResponse(status: response.status, headers: response.headers, body: body)
     }
@@ -477,7 +533,43 @@ public actor FreebuffService {
     private func healthJSON() -> String {
         let status = accountPool.status()
         let accountState = status.total == 0 ? "not_configured" : (status.available > 0 ? "configured" : "cooling_down")
-        return "{\"status\":\"ok\",\"version\":\"\(AppInfo.version)\",\"accounts\":\(status.total),\"available_accounts\":\(status.available),\"cooling_down_accounts\":\(status.coolingDown),\"account_state\":\"\(accountState)\"}"
+        return "{\"status\":\"ok\",\"version\":\"\(AppInfo.version)\",\"accounts\":\(status.total),\"available_accounts\":\(status.available),\"cooling_down_accounts\":\(status.coolingDown),\"account_state\":\"\(accountState)\",\"billing\":\(billingJSON()),\"peak\":\(peakJSON())}"
+    }
+
+    /// 高峰状态（诊断用：确认“避开高峰”策略是否在生效）。
+    private func peakJSON() -> String {
+        let status = peakStatus
+        let ends = status.endsAt.map { "\"\(ISO8601DateFormatter().string(from: $0))\"" } ?? "null"
+        let rows = status.observedPeakRows.map { "\"\(Self.escapeJSON($0))\"" }.joined(separator: ",")
+        return "{\"avoid_peak_enabled\":\(status.avoidPeakEnabled),\"active\":\(status.active),\"window_utc\":\"00:00-10:00\",\"ends_at\":\(ends),\"observed_peak_rows\":[\(rows)],\"default_model\":\"\(Self.escapeJSON(ModelCatalog.effectiveDefaultModel(peak: status)))\"}"
+    }
+
+    /// 新计费（Freebucks）摘要：模式 + 观测到的会话单价（含高峰附加费）。
+    /// `legacy_rate_limits_by_model` = 尚无账号观测到 freebucks（旧服务端/未进入
+    /// rollout），此时选号与额度判定完全走旧逻辑。
+    private func billingJSON() -> String {
+        var source = "legacy_rate_limits_by_model"
+        var prices: [String: Double] = [:]
+        var peak: FreebuffFreebucks.Peak?
+        for token in accountPool.allTokens {
+            guard let snapshot = accountPool.freebucksSnapshot(for: token) else { continue }
+            source = "freebucks"
+            for (model, price) in snapshot.prices {
+                let effective = snapshot.price(for: model) ?? price
+                if let existing = prices[model] { prices[model] = min(existing, effective) }
+                else { prices[model] = effective }
+            }
+            if peak == nil { peak = snapshot.peak }
+        }
+        let pricesJSON = prices.keys.sorted().map { model in
+            "\"\(Self.escapeJSON(model))\":\(prices[model] ?? 0)"
+        }.joined(separator: ",")
+        var peakJSON = "null"
+        if let peak {
+            let ids = peak.modelIds.map { "\"\(Self.escapeJSON($0))\"" }.joined(separator: ",")
+            peakJSON = "{\"model_ids\":[\(ids)],\"surcharge\":\(peak.surcharge)}"
+        }
+        return "{\"source\":\"\(source)\",\"unit\":\"freebucks_per_session\",\"prices\":{\(pricesJSON)},\"peak\":\(peakJSON)}"
     }
 
     private func modelsJSON() -> String {
@@ -508,7 +600,7 @@ public actor FreebuffService {
         guard let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
             return .text(status: 400, body: "{\"error\":{\"message\":\"Invalid JSON\",\"type\":\"parse_error\"}}")
         }
-        let model = json["model"] as? String ?? ModelCatalog.defaultModelID
+        let model = json["model"] as? String ?? ModelCatalog.effectiveDefaultModel(peak: peakStatus)
         guard isModelAvailable(model) else { return unsupportedModelResponse(model) }
         let messages = json["messages"] as? [[String: Any]] ?? []
         do {
@@ -567,7 +659,7 @@ public actor FreebuffService {
         guard let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
             return .text(status: 400, body: "{\"error\":{\"message\":\"Invalid JSON\",\"type\":\"parse_error\"}}")
         }
-        let model = json["model"] as? String ?? ModelCatalog.defaultModelID
+        let model = json["model"] as? String ?? ModelCatalog.effectiveDefaultModel(peak: peakStatus)
         guard isModelAvailable(model) else { return unsupportedModelResponse(model) }
         let messages = responseMessages(from: json)
         let chatParameters = responsesToChatParameters(json)
@@ -609,7 +701,7 @@ public actor FreebuffService {
         guard let json = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
             return anthropicError(status: 400, type: "invalid_request_error", message: "Invalid JSON body")
         }
-        let requestedModel = json["model"] as? String ?? ModelCatalog.defaultModelID
+        let requestedModel = json["model"] as? String ?? ModelCatalog.effectiveDefaultModel(peak: peakStatus)
         // Anthropic-compatible clients usually send Claude model names. The
         // upstream only accepts Freebuff model IDs, so resolve aliases before
         // creating the session and building the upstream payload. 未知模型显式
@@ -900,7 +992,7 @@ public actor FreebuffService {
             } catch let error as ServiceError {
                 tried.insert(current)
                 guard Self.isQuotaExhausted(error),
-                      let next = Self.degradeTarget(from: current, tried: tried),
+                      let next = Self.degradeTarget(from: current, tried: tried, peak: peakStatus),
                       ModelCatalog.local.contains(where: { $0.id == next })
                 else { throw error }
                 Self.appendDiagnosticLog("model \(current) quota exhausted on all accounts, degrading to \(next)")
@@ -912,14 +1004,21 @@ public actor FreebuffService {
     /// 降级链下一跳：premium 按 [flash, mimo] 顺序走；flash/glm 等非 mimo 的
     /// unlimited 行耗尽时直接到 mimo（与 flash 不同 lane/pool，仍可能成功，且
     /// unmetered 建 session 不烧额度，重试成本低）。mimo 为终点；未知模型不降级。
-    static func degradeTarget(from model: String, tried: Set<String>) -> String? {
+    ///
+    /// 高峰贵窗口（`peak`）：降级目标也优先非贵价行——降级是为了“还能用”，
+    /// 没有理由在省钱的窗口里降到一行每次会话都带附加费的模型上。候选被过滤空时
+    /// 回退原链（宁可贵点也别直接失败）。
+    static func degradeTarget(from model: String, tried: Set<String>, peak: PeakStatus? = nil) -> String? {
         guard ModelCatalog.local.contains(where: { $0.id == model }) else { return nil }
         let mimo = ModelCatalog.secondaryFallbackModelID
         if model == mimo { return nil }
-        if ModelCatalog.local.first(where: { $0.id == model })?.group == "premium" {
-            return [ModelCatalog.fallbackModelID, mimo].first(where: { !tried.contains($0) })
+        let isPremium = ModelCatalog.local.first(where: { $0.id == model })?.group == "premium"
+        var candidates = isPremium ? [ModelCatalog.fallbackModelID, mimo] : [mimo]
+        if let peak, peak.avoidPeakEnabled {
+            let preferred = candidates.filter { !peak.shouldAvoid($0) }
+            if !preferred.isEmpty { candidates = preferred }
         }
-        return tried.contains(mimo) ? nil : mimo
+        return candidates.first(where: { !tried.contains($0) })
     }
 
     /// 判断错误是否表示“指定模型在账号池上已无可用用量”：全部账号进入冷却，
@@ -931,6 +1030,8 @@ public actor FreebuffService {
         case .allAccountsCooling:
             return true
         case .upstreamStatus(let status, let detail), .sessionFailed(let status, let detail):
+            // 402 = 新计费（Freebucks）下当日预算/余额不足以开新会话。
+            if status == 402 { return true }
             return status == 429 && !isIPScopedFailure(detail)
         case .runFailed(let status):
             return status == 429
@@ -955,7 +1056,7 @@ public actor FreebuffService {
             ?? sessions.values.first {
                 $0.model == model && $0.expiresAt > now.addingTimeInterval(60)
             }?.token
-        var candidates = accountPool.orderedCandidates(preferredToken: preferred)
+        var candidates = accountPool.orderedCandidates(preferredToken: preferred, model: model)
 
         // 单账号当日请求预算（accountDailyRequestCap，0 = 不限）：超过上限的账号
         // 本轮跳过，控制每个账号的日请求量、摊薄风控特征。
@@ -1091,7 +1192,7 @@ public actor FreebuffService {
             throw error
         }
         return AsyncThrowingStream<Data, Error> { continuation in
-            Task {
+            let task = Task {
                 defer { Task { await self.upstreamGate.release() } }
                 do {
                     for try await chunk in stream { continuation.yield(chunk) }
@@ -1100,6 +1201,9 @@ public actor FreebuffService {
                     continuation.finish(throwing: error)
                 }
             }
+            // 客户端断开时取消消费任务：AsyncThrowingStream 迭代会在任务取消时抛
+            // CancellationError → defer 释放 upstreamGate 并发位（H-1 后半部分）。
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
     }
 
@@ -1227,7 +1331,7 @@ public actor FreebuffService {
         maxOutputCharacters: Int? = nil
     ) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream<Data, Error> { (continuation: AsyncThrowingStream<Data, Error>.Continuation) in
-            Task {
+            let task = Task {
                 var decoder = SSEDecoder()
                 var remaining = maxOutputCharacters ?? Int.max
                 let capActive = maxOutputCharacters != nil
@@ -1286,6 +1390,9 @@ public actor FreebuffService {
                     continuation.finish(throwing: error)
                 }
             }
+            // 客户端断开/停止消费时取消任务：peeker 的 URLSession 行迭代支持协作
+            // 式取消，取消后立即停拉上游（H-3 SwiftUI 侧）。
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
     }
 
@@ -1530,6 +1637,9 @@ public actor FreebuffService {
     private var premiumQuotas: [String: PremiumQuota] = [:]
 
     func recordPremiumQuota(token: String, status: Int, object: [String: Any]) {
+        // 新计费（2026-09 起）：同一响应若带 freebucks 钱包也记下来（复用既有
+        // /api/v1/usage 查询，不新增任何上游探测）。
+        accountPool.recordFreebucks(token: token, snapshot: FreebuffFreebucks.parse(from: object))
         let parsed = Self.parsePremiumQuota(object)
         let raw: String?
         if parsed.remaining == nil && parsed.used == nil && parsed.limit == nil {
@@ -2001,14 +2111,16 @@ public actor FreebuffService {
     /// `data` 为 nil 时仅按状态码记录（用于不可读取 body 的流式成功场景）。
     private func observeAccount(token: String, status: Int, data: Data? = nil) {
         var upstreamState: String? = nil
-        if let data {
-            if let object = try? jsonObject(data), let raw = object["status"] as? String {
-                upstreamState = raw
-            } else if let object = try? jsonObject(data), let raw = object["state"] as? String {
-                upstreamState = raw
-            }
+        var freebucks: FreebuffFreebucks? = nil
+        if let data, let object = try? jsonObject(data) {
+            upstreamState = (object["status"] as? String) ?? (object["state"] as? String)
+            // 新计费（2026-09 起）：会话响应携带 Freebucks 钱包（余额/每日池/
+            // 计划/会话单价/高峰附加费）。没有该块说明是旧服务端或未进入 rollout，
+            // 此时 recordFreebucks 不动旧快照，行为保持旧计费不变。
+            freebucks = FreebuffFreebucks.parse(from: object)
         }
         accountPool.recordObservation(token: token, status: status, upstreamState: upstreamState)
+        accountPool.recordFreebucks(token: token, snapshot: freebucks)
     }
 
     private func jsonResponse(_ object: [String: Any]) throws -> LocalHTTPResponse {

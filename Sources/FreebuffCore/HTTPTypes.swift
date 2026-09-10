@@ -5,12 +5,15 @@ public struct LocalHTTPRequest: Sendable {
     public let path: String
     public let headers: [String: String]
     public let body: Data
+    /// 对端地址（NWConnection 远端端点），用于区分本地回环直连与隧道转发流量。
+    public let peerAddress: String?
 
-    public init(method: String, path: String, headers: [String: String] = [:], body: Data = Data()) {
+    public init(method: String, path: String, headers: [String: String] = [:], body: Data = Data(), peerAddress: String? = nil) {
         self.method = method
         self.path = path
         self.headers = headers
         self.body = body
+        self.peerAddress = peerAddress
     }
 
     public func header(_ name: String) -> String? {

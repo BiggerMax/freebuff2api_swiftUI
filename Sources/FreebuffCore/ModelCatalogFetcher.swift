@@ -67,13 +67,20 @@ public enum ModelCatalogFetcher {
 
     /// 官方 mimoModels.mimoV25 间接引用的兜底值。
     static let knownDefaults = ["mimoV25": "mimo/mimo-v2.5"]
+    /// 跨文件/非字面量常量兜底（agent 映射里 [X] 引用它们，但定义不在拉取的
+    /// 文件里；逐层追 import 链会越挖越深）。与 workers 的 extraKnownModelIds 一致。
+    static let extraKnownModelIds = [
+        // 定义在 common/src/constants/freebuff-model-entitlements.ts
+        "FREEBUFF_SOLAR_PRO_4_MODEL_ID": "upstage/solar-pro4",
+    ]
     /// 裸标识符被视为模型 ID 的形状校验（对齐 workers 正则）。
     static let modelIDPattern = "^[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.:/\\-]+$"
 
     /// 解析 `export const NAME = 'lit' | ident.member | ident`。
     /// 允许等号后的跨行空白（stable-ids.ts 的值写在下一行）。
     static func parseConstants(_ source: String) -> [String: String] {
-        var table: [String: String] = [:]
+        let source = stripComments(source)
+        var table: [String: String] = extraKnownModelIds
         let pattern = #"export\s+const\s+([A-Z0-9_]+)\s*=\s*(?:'([^']*)'|([A-Za-z0-9_.]+))"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return table }
         let range = NSRange(source.startIndex..., in: source)
@@ -189,16 +196,62 @@ public enum ModelCatalogFetcher {
     /// 解析官方暂停/下架模型名单 `FREEBUFF_PAUSED_FREE_MODEL_IDS`。
     /// 这些模型在 free 编码模式下已不可用（例如 2026-08-27 从 free mode 撤回的
     /// Ox Alpha），应既不进入目录、也不被请求命中。
+    /// 剥离注释（引号感知）。上游注释里会引用常量名与 `[...]`，直接解析会把
+    /// 注释当成真实条目（例如 FREEBUFF_MODELS 的头部注释里写了
+    /// “FREEBUFF_MODELS[0]”），所以解析前必须先剔除注释。
+    static func stripComments(_ source: String) -> String {
+        var out = ""
+        var chars = Array(source)
+        var i = 0
+        var quote: Character? = nil
+        while i < chars.count {
+            let ch = chars[i]
+            let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            if let q = quote {
+                out.append(ch)
+                if ch == "\\" {
+                    if let n = next { out.append(n) }
+                    i += 2
+                    continue
+                }
+                if ch == q { quote = nil }
+                i += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" || ch == "`" {
+                quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "/" && next == "/" {
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+                continue
+            }
+            if ch == "/" && next == "*" {
+                i += 2
+                while i < chars.count && !(chars[i] == "*" && i + 1 < chars.count && chars[i + 1] == "/") { i += 1 }
+                i += 2
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
+    }
+
     static func parsePausedIDs(_ source: String, constants: [String: String]) -> Set<String> {
         var result: Set<String> = []
-        let pattern = #"export\s+const\s+FREEBUFF_PAUSED_FREE_MODEL_IDS\s*=\s*\[([^\]]*)\]"#
+        let code = stripComments(source)
+        // 允许类型注解：`FREEBUFF_PAUSED_FREE_MODEL_IDS: readonly string[] = [`
+        let pattern = #"export\s+const\s+FREEBUFF_PAUSED_FREE_MODEL_IDS\s*(?::[^=]*)?=\s*\[([^\]]*)\]"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              let match = regex.firstMatch(in: code, range: NSRange(code.startIndex..., in: code)),
               match.numberOfRanges > 1,
-              let itemsRange = Range(match.range(at: 1), in: source)
+              let itemsRange = Range(match.range(at: 1), in: code)
         else { return result }
-        let constArrays = parseConstArrays(source, constants: constants)
-        for id in expandPoolItems(String(source[itemsRange]), constants: constants, constArrays: constArrays) {
+        let constArrays = parseConstArrays(code, constants: constants)
+        for id in expandPoolItems(String(code[itemsRange]), constants: constants, constArrays: constArrays) {
             result.insert(id)
         }
         return result
@@ -251,21 +304,60 @@ public enum ModelCatalogFetcher {
     }
 
     /// 解析官方选择器数组 `FREEBUFF_MODELS = [A_MODEL, B_MODEL, ...]`，
-    /// 返回按 UI 顺序排列的对象常量名（忽略注释与条件展开）。
+    /// 返回按 UI 顺序排列的对象常量名。
+    /// 支持条件 spread `...(FLAG ? [X_MODEL] : [])`（MiMo 就是这种写法），
+    /// 并按同一文件里 `export const FLAG = true|false` 求值。
     static func parsePickerOrder(_ source: String) -> [String] {
-        guard let arrayRange = source.range(of: "export const FREEBUFF_MODELS = [") else { return [] }
-        guard let close = source[arrayRange.upperBound...].range(of: "]") else { return [] }
-        let body = String(source[arrayRange.upperBound..<close.lowerBound])
-        let pattern = #"^\s*([A-Z0-9_]+),\s*$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return [] }
+        let source = stripComments(source)
+        guard let arrayRange = source.range(of: "export const FREEBUFF_MODELS") else { return [] }
+        // 类型注解可选：跳过 `: readonly ...` 后找 `=[`
+        guard let eq = source.range(of: "=", range: arrayRange.upperBound..<source.endIndex),
+              let open = source[eq.upperBound...].range(of: "[") else { return [] }
+        // 括号配对找数组结束（体内含条件 spread 的 []）
+        var depth = 0
+        var end: String.Index?
+        var cursor = open.lowerBound
+        while cursor < source.endIndex {
+            let ch = source[cursor]
+            if ch == "[" { depth += 1 }
+            else if ch == "]" {
+                depth -= 1
+                if depth == 0 { end = cursor; break }
+            }
+            cursor = source.index(after: cursor)
+        }
+        guard let close = end else { return [] }
+        let body = String(source[open.upperBound..<close])
+
+        // flag 表：`export const FLAG = true|false`
+        var flags: [String: Bool] = [:]
+        if let flagRegex = try? NSRegularExpression(pattern: #"export\s+const\s+([A-Z0-9_]+)\s*=\s*(true|false)\b"#) {
+            let full = NSRange(source.startIndex..., in: source)
+            for match in flagRegex.matches(in: source, range: full) {
+                guard let nameRange = Range(match.range(at: 1), in: source),
+                      let valueRange = Range(match.range(at: 2), in: source) else { continue }
+                flags[String(source[nameRange])] = source[valueRange] == "true"
+            }
+        }
+
         var order: [String] = []
+        let pattern = #"\.\.\.\(\s*([A-Z0-9_]+)\s*\?\s*\[([^\]]*)\]\s*:\s*\[([^\]]*)\]\s*\)|([A-Z0-9_]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let range = NSRange(body.startIndex..., in: body)
         for match in regex.matches(in: body, range: range) {
-            guard match.numberOfRanges > 1,
-                  match.range(at: 1).location != NSNotFound,
-                  let r = Range(match.range(at: 1), in: body)
-            else { continue }
-            order.append(String(body[r]))
+            func group(_ i: Int) -> String? {
+                guard match.range(at: i).location != NSNotFound,
+                      let r = Range(match.range(at: i), in: body) else { return nil }
+                return String(body[r])
+            }
+            if let flag = group(1) {
+                let branch = flags[flag] == false ? group(3) : group(2)
+                for token in (branch ?? "").components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted) where !token.isEmpty {
+                    order.append(token)
+                }
+            } else if let token = group(4) {
+                order.append(token)
+            }
         }
         return order
     }

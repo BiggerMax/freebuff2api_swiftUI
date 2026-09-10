@@ -31,8 +31,11 @@ struct LocalHTTPServerTests {
         #expect(data.count == ModelCatalog.sortedByGroup().count)
 
         // Unlimited tier first, then premium — every model is covered.
+        // 内置基线 = 官方选择器列表（6 行）：unlimited 4 + premium 2，
+        // unlimited 组按 id 字母序在前。
+        // （Solar Pro 4 依官方 entitlement `fullAccess.premium = false` 归 unlimited。）
         let permissions = data.compactMap { $0["permission"] as? String }
-        #expect(permissions == ["unlimited", "unlimited", "unlimited", "premium", "premium"])
+        #expect(permissions == ["unlimited", "unlimited", "unlimited", "unlimited", "premium", "premium"])
         #expect(data.first?["id"] as? String == "deepseek/deepseek-v4-flash")
 
         // Capability fields on a premium model.
@@ -58,7 +61,8 @@ struct LocalHTTPServerTests {
         #expect(glm["agent"] as? String == "base2-free-glm-5-3-flash")
 
         let solar = try #require(data.first { ($0["id"] as? String) == "upstage/solar-pro4" })
-        #expect(solar["permission"] as? String == "premium")
+        // 官方 entitlement：`fullAccess.premium = false` → unlimited。
+        #expect(solar["permission"] as? String == "unlimited")
         #expect(solar["agent"] as? String == "base2-free-solar-pro4")
     }
 

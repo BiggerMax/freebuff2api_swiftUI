@@ -32,6 +32,16 @@ public struct AccountUsageEntry: Identifiable, Sendable, Equatable {
     public let isCooling: Bool
     public let coolsUntil: Date?
     public let lastUsedAt: Date?
+    /// 新计费（2026-09 起）：该号观测到的 Freebucks 余额与每日池余量。
+    /// 未观测到 freebucks（旧服务端 / 未进入 rollout）时为 nil。
+    public let freebucksBalance: Double?
+    public let freebucksDailyRemaining: Double?
+    public let planId: String?
+    /// 该号观测到的会话单价表（模型 → 当前单价，已含高峰附加费）；
+    /// 旧计费 / 未观测时为空。
+    public let freebucksPrices: [String: Double]
+    /// 该号是否免额度（quotaExempt）：免额度时余额不限制可开次数。
+    public let freebucksQuotaExempt: Bool
 
     public var id: String { maskedToken }
     public var totalBytes: Int64 { bytesIn + bytesOut }
@@ -45,7 +55,12 @@ public struct AccountUsageEntry: Identifiable, Sendable, Equatable {
         expiresAt: Date?,
         isCooling: Bool,
         coolsUntil: Date?,
-        lastUsedAt: Date?
+        lastUsedAt: Date?,
+        freebucksBalance: Double? = nil,
+        freebucksDailyRemaining: Double? = nil,
+        planId: String? = nil,
+        freebucksPrices: [String: Double] = [:],
+        freebucksQuotaExempt: Bool = false
     ) {
         self.maskedToken = maskedToken
         self.requestCount = requestCount
@@ -56,6 +71,11 @@ public struct AccountUsageEntry: Identifiable, Sendable, Equatable {
         self.isCooling = isCooling
         self.coolsUntil = coolsUntil
         self.lastUsedAt = lastUsedAt
+        self.freebucksBalance = freebucksBalance
+        self.freebucksDailyRemaining = freebucksDailyRemaining
+        self.planId = planId
+        self.freebucksPrices = freebucksPrices
+        self.freebucksQuotaExempt = freebucksQuotaExempt
     }
 }
 

@@ -65,6 +65,7 @@ struct AccountUsageView: View {
                                     )
                                 }
                             }
+                            .glassContainer()
                         }
                     }
                 }
@@ -73,7 +74,7 @@ struct AccountUsageView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
         .task { await model.refreshAccountsNow() }
     }
 
@@ -105,10 +106,11 @@ private struct SummaryTile: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassHighlight(corner: 14)
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tint.opacity(0.25), lineWidth: 1)
+                .strokeBorder(.primary.opacity(0.06), lineWidth: 1)
         }
     }
 }
@@ -143,6 +145,25 @@ private struct AccountUsageRow: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(AppPalette.mint.opacity(0.12), in: Capsule())
+                }
+            }
+
+            // 新计费（2026-09 起）：Freebucks 钱包（余额 / 每日池余量 / 计划）。
+            // 未观测到 freebucks（旧服务端或未进入 rollout）时不渲染。
+            if entry.freebucksBalance != nil || entry.freebucksDailyRemaining != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "dollarsign.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(AppPalette.mint)
+                    Text(freebucksText)
+                        .font(.caption2.monospaced())
+                        .textSelection(.enabled)
+                    Spacer()
+                    if let planId = entry.planId {
+                        Text(planId)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
 
@@ -182,11 +203,20 @@ private struct AccountUsageRow: View {
             }
         }
         .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassHighlight(corner: 14)
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 1)
         }
+    }
+
+    /// Freebucks 单行文案（余额为“每日池 + 钱包”的合计口径，对齐服务端 balance）。
+    private var freebucksText: String {
+        var parts: [String] = []
+        if let balance = entry.freebucksBalance { parts.append("Freebucks \(trimmedFreebucks(balance))") }
+        if let daily = entry.freebucksDailyRemaining { parts.append("今日池 \(trimmedFreebucks(daily))") }
+        return parts.joined(separator: " · ")
     }
 
     private static func formattedRemaining(_ interval: TimeInterval) -> String {
@@ -294,7 +324,7 @@ struct APIGuideView: View {
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
     }
 }
 
@@ -440,7 +470,7 @@ private struct CodeBlock: View {
     }
 
     /// A code-block backdrop that adapts to the current appearance: a soft
-    /// surface in light mode, a dark surface for readability in dark mode.
+    /// glass layer that keeps code crisp over the translucent card.
     private var codeBlockBackground: some View {
         ZStack {
             Color(nsColor: .textBackgroundColor)
@@ -624,6 +654,10 @@ struct ModelsView: View {
                     OverviewMetric(icon: "clock.fill", value: lastRefreshText, title: "最近刷新", tint: AppPalette.violet)
                 }
 
+                FreebucksAccountsCard()
+
+                PeakAvoidanceCard()
+
                 if case .failed(let message) = model.modelCatalogState {
                     Label("刷新失败：\(message)", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -653,13 +687,14 @@ struct ModelsView: View {
                             ModelCard(model: item)
                         }
                     }
+                    .glassContainer()
                 }
             }
             .padding(30)
             .frame(maxWidth: 1000)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
         .task {
             // 打开页面时若目录过期且退避到期则补一次拉取；持续维持由 AppModel
             // 的共享轮询按 catalogRefreshInterval 节流负责。失败回退内置基线。
@@ -674,10 +709,14 @@ struct ModelsView: View {
 
 private struct ModelCard: View {
     let model: ModelDescriptor
+    @Environment(AppModel.self) private var app
 
     private var tint: Color {
         model.group == "premium" ? AppPalette.violet : AppPalette.mint
     }
+
+    /// 该模型当前 Freebucks 会话单价（含高峰附加费）；未计价为 nil。
+    private var freebucksPrice: Double? { app.freebucksPrice(for: model.id) }
 
     var body: some View {
         HStack(spacing: 13) {
@@ -692,12 +731,89 @@ private struct ModelCard: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                // 新计费：模型当前单价 + 按余额估算的可开次数。
+                if let price = freebucksPrice {
+                    HStack(spacing: 4) {
+                        Image(systemName: "dollarsign.circle.fill")
+                        Text("\(trimmedFreebucks(price)) Freebucks/次")
+                        if let sessions = app.freebucksAffordableSessions(for: model.id) {
+                            Text("· 可开 \(sessions) 次")
+                        } else {
+                            Text("· 不限")
+                        }
+                    }
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(AppPalette.mint)
+                    .lineLimit(1)
+                } else if app.hasFreebucksData {
+                    Text("免 Freebucks")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
             }
             Spacer()
             // 权限档位徽标（对齐 freebuff CLI 的 Unlimited / Premium 分组）。
             PermissionBadge(label: model.groupLabel, isPremium: model.group == "premium")
         }
         .softCard(padding: 13)
+    }
+}
+
+/// 模型中心的「账户剩余 Freebucks」卡片：逐号列出各账号观测到的余额
+/// （“每日池 + 钱包”合计口径，对齐服务端 balance）。未观测到 Freebucks
+/// （旧计费 / 未进入灰度）时给出说明，不渲染逐号行。
+private struct FreebucksAccountsCard: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label("账户剩余 Freebucks", systemImage: "dollarsign.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if app.hasFreebucksData {
+                    Text("\(app.freebucksAccounts.count) 个账号")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if app.freebucksAccounts.isEmpty {
+                Text("当前账号未观测到 Freebucks（旧计费或未进入灰度），暂无法按会话计价。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(app.freebucksAccounts) { entry in
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(AppPalette.blue)
+                        Text(entry.maskedToken)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Spacer()
+                        Text(Self.balanceText(entry))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(AppPalette.mint)
+                            .textSelection(.enabled)
+                        if let planId = entry.planId {
+                            Text(planId)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        }
+        .softCard()
+    }
+
+    /// 单账号余额文案：“Freebucks 38 · 今日池 8”。
+    private static func balanceText(_ entry: AccountUsageEntry) -> String {
+        var parts: [String] = []
+        if let balance = entry.freebucksBalance { parts.append("Freebucks \(trimmedFreebucks(balance))") }
+        if let daily = entry.freebucksDailyRemaining { parts.append("今日池 \(trimmedFreebucks(daily))") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -718,6 +834,97 @@ private struct OverviewMetric: View {
             Spacer()
         }
         .softCard(padding: 13)
+    }
+}
+
+/// 「避开高峰」可见状态卡（模型中心 / 账号页共用）：
+/// - 当前是否处于高峰窗口，何时结束（含倒计时）；
+/// - 本次是否因避让更换了缺省模型（对比 effectiveDefault 与原始缺省）；
+/// - 服务端权威避让名单（无观测数据时回退 DeepSeek 系）。
+struct PeakAvoidanceCard: View {
+    @Environment(AppModel.self) private var model
+
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// 共享轮询每 3s 刷新 peakStatus；尚未拿到快照时用开关本地构造。
+    private var status: PeakStatus {
+        model.peakStatus ?? PeakStatus(avoidPeakEnabled: model.avoidPeakModels)
+    }
+
+    /// 服务端实际生效的缺省模型（避让命中时会换成第一个非贵价行）。
+    private var effectiveDefault: String { ModelCatalog.effectiveDefaultModel(peak: status) }
+
+    /// 本次是否因避让把缺省从原始缺省行换开。
+    private var swappedDefault: Bool { effectiveDefault != ModelCatalog.defaultModelID }
+
+    var body: some View {
+        @Bindable var model = model
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Label("避开高峰贵窗口", systemImage: "sun.max.trianglebadge.exclamationmark")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    StatusPill(
+                        title: status.active ? "窗口中" : "窗口外",
+                        color: status.active ? AppPalette.warm : .secondary,
+                        icon: status.active ? "sun.max.fill" : "moon.stars.fill"
+                    )
+                    Toggle("避开高峰", isOn: $model.avoidPeakModels)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .labelsHidden()
+                        .help(status.avoidPeakEnabled ? "避让已开启（设置页可关闭）" : "避让已关闭，点击开启")
+                }
+
+                if status.active, let ends = status.endsAt {
+                    let remaining = max(0, Int(ends.timeIntervalSince(context.date).rounded(.up)))
+                    Text("高峰窗口进行中，\(Self.clockFormatter.string(from: ends)) 结束（剩 \(Self.remainingText(remaining))）· UTC 10:00 收窗，北京周末全天非高峰。")
+                        .font(.caption)
+                        .foregroundStyle(status.avoidPeakEnabled ? AppPalette.warm : .secondary)
+                } else {
+                    Text("当前不在高峰窗口。窗口为工作日 00:00–10:00 UTC，期间贵价行按会话加收 peak 附加费。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider().opacity(0.45)
+
+                HStack(spacing: 8) {
+                    Text("本次缺省模型")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(effectiveDefault)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .textSelection(.enabled)
+                    if swappedDefault {
+                        Label("已因避让更换（原 \(ModelCatalog.defaultModelID)）", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2)
+                            .foregroundStyle(AppPalette.warm)
+                    } else {
+                        Text(status.avoidPeakEnabled ? "未更换" : "避让已关闭，按原价使用")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+
+                Text("避让名单：\(status.observedPeakRows.isEmpty ? "DeepSeek 系（本地窗口回退）" : status.observedPeakRows.joined(separator: "、"))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .softCard()
+    }
+
+    private static func remainingText(_ seconds: Int) -> String {
+        if seconds >= 3600 { return "\(seconds / 3600)小时\((seconds % 3600) / 60)分" }
+        if seconds >= 60 { return "\(seconds / 60)分\(seconds % 60)秒" }
+        return "\(seconds)秒"
     }
 }
 
@@ -750,6 +957,8 @@ struct AccountsView: View {
                     OverviewMetric(icon: "checkmark.circle.fill", value: "\(model.accountStatus.available)", title: "当前可用", tint: AppPalette.mint)
                     OverviewMetric(icon: "clock.fill", value: "\(model.accountStatus.coolingDown)", title: "冷却中", tint: AppPalette.warm)
                 }
+
+                PeakAvoidanceCard()
 
                 if model.tokens.isEmpty {
                     VStack(spacing: 14) {
@@ -806,7 +1015,7 @@ struct AccountsView: View {
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
     }
 }
 
@@ -873,7 +1082,8 @@ private struct AccountPoolRow: View {
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 12)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .glassHighlight(corner: 12)
     }
 
     private static func formattedRemaining(_ interval: TimeInterval) -> String {
@@ -971,7 +1181,8 @@ struct EgressView: View {
                             }
                             .padding(.vertical, 6)
                             .padding(.horizontal, 12)
-                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .glassHighlight(corner: 12)
                         }
                     }
                     .softCard()
@@ -997,7 +1208,7 @@ struct EgressView: View {
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
         .task { await runCheck() }
     }
 
@@ -1245,6 +1456,16 @@ struct SettingsView: View {
                     Text("API 仍可逐请求覆盖：chat 用 reasoning_effort、Responses 用 reasoning.effort、Anthropic 用 thinking.budget_tokens；超出模型档位的逐请求值会被钳制到最近可用档。无档位模型（如 MiniMax）不受默认档影响。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Divider()
+                    SettingRow(title: "避开高峰贵窗口", detail: model.peakWindowDetail) {
+                        Toggle("避开高峰贵窗口", isOn: $model.avoidPeakModels)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                    Text("工作日 00:00–10:00 UTC（太平洋 17:00–03:00，北京周末除外）DeepSeek 系模型按会话加收 peak 附加费（Freebucks 更贵）。开启后只在“我们自己选模型”时避让——请求未指定 model 的缺省，以及额度耗尽后的降级目标——**绝不替换调用方显式指定的模型**。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 SettingsCard(title: "公网访问", icon: "globe.americas.fill") {
@@ -1255,7 +1476,7 @@ struct SettingsView: View {
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AppPalette.page)
+        .background(LiquidBackground())
     }
 }
 
@@ -1457,7 +1678,8 @@ struct PublicAccessView: View {
                         CopyButton(value: url, title: "复制公网地址")
                     }
                     .padding(10)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .glassHighlight(corner: 10)
 
                     if let dnsWarning = snapshot.dnsWarning {
                         HStack(alignment: .top, spacing: 8) {
@@ -1655,7 +1877,8 @@ private struct UsageMetric: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .glassHighlight(corner: 10)
     }
 }
 
@@ -1730,7 +1953,8 @@ struct TokenManagementRow: View {
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 10)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .glassHighlight(corner: 8)
     }
 
     private static func formattedRemaining(_ interval: TimeInterval) -> String {
@@ -1738,4 +1962,9 @@ struct TokenManagementRow: View {
         if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s" }
         return "\(seconds)s"
     }
+}
+
+/// Freebucks 数值文案：整数不带小数，非整数保留一位。
+private func trimmedFreebucks(_ value: Double) -> String {
+    value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
 }

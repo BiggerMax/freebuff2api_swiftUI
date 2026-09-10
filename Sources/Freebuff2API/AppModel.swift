@@ -74,6 +74,30 @@ final class AppModel {
             Task { [v = defaultReasoningEffort] in await service.setDefaultReasoningEffort(v) }
         }
     }
+    /// 「避开高峰贵窗口」（省 Freebucks）：默认开。工作日 00:00–10:00 UTC
+    /// （北京周末除外）把缺省模型与降级目标优先落到非贵价行；调用方显式指定的
+    /// 模型绝不替换。关闭后完全按旧行为。
+    var avoidPeakModels: Bool {
+        didSet {
+            UserDefaults.standard.set(avoidPeakModels, forKey: "svc.avoidPeakModels")
+            Task { await service.setAvoidPeakModels(avoidPeakModels) }
+        }
+    }
+
+    /// 最近一次从服务读到的高峰状态（轮询刷新，用于设置界面文案）。
+    var peakStatus: PeakStatus?
+
+    /// 设置界面用的高峰说明：窗口内显示何时结束；窗口外说明未生效。
+    var peakWindowDetail: String {
+        let status = peakStatus ?? PeakStatus(avoidPeakEnabled: avoidPeakModels)
+        guard status.avoidPeakEnabled else { return "已关闭（DeepSeek 系按原价计费）" }
+        guard status.active else { return "窗口外（工作日 00:00–10:00 UTC 生效）" }
+        let formatter = ISO8601DateFormatter()
+        let ends = status.endsAt.map { formatter.string(from: $0) } ?? "10:00 UTC"
+        let rows = status.observedPeakRows.isEmpty ? "DeepSeek 系" : "\(status.observedPeakRows.joined(separator: "、"))"
+        return "生效中 · 至 \(ends) · 避让：\(rows)"
+    }
+
     var notice = ""
     /// 全局提示的语义类别（配合 notice 决定横幅配色）。
     var noticeTone: NoticeTone = .info
@@ -179,6 +203,12 @@ final class AppModel {
         // （默认 2），默认思考档跟随上游。
         let storedConcurrency = UserDefaults.standard.integer(forKey: "svc.maxUpstreamConcurrency")
         maxUpstreamConcurrency = storedConcurrency == 0 ? 2 : min(max(1, storedConcurrency), 4)
+        // 缺省开（未写过该键即为 true）；显式关过的用户保持关闭。
+        if UserDefaults.standard.object(forKey: "svc.avoidPeakModels") == nil {
+            avoidPeakModels = true
+        } else {
+            avoidPeakModels = UserDefaults.standard.bool(forKey: "svc.avoidPeakModels")
+        }
         defaultReasoningEffort = UserDefaults.standard.string(forKey: "svc.defaultReasoningEffort")
         tunnelManager = TunnelManager()
         service.installHTTPHandler()
@@ -206,6 +236,7 @@ final class AppModel {
         // 请求策略下发（全部成员就绪后）：并发上限与默认思考档。
         Task {
             await service.setMaxUpstreamConcurrency(maxUpstreamConcurrency)
+            await service.setAvoidPeakModels(avoidPeakModels)
             await service.setDefaultReasoningEffort(defaultReasoningEffort)
         }
         // 菜单栏常驻实时速度采样（独立于可见性门控的共享轮询）。
@@ -216,9 +247,9 @@ final class AppModel {
     /// 驱动菜单栏标签上的“实时速度”展示。
     var realtimeBytesPerSecond: Double = 0
 
-    /// 菜单栏标签文字：当前模型名 + 实时速度。
+    /// 菜单栏标签文字：当前模型简称 + 实时速度（简称去掉版本号/日期，节省状态栏宽度）。
     var menuBarStatusText: String {
-        let name = ModelCatalog.local.first { $0.id == selectedModel }?.displayName ?? selectedModel
+        let name = ModelCatalog.local.first { $0.id == selectedModel }?.shortName ?? selectedModel
         return "\(name) · \(Self.formatSpeed(realtimeBytesPerSecond))"
     }
 
@@ -684,6 +715,35 @@ final class AppModel {
     private func refreshAccountUsageState() async {
         accountUsage = await service.accountUsageSnapshot()
         premiumQuotas = await service.premiumQuotaSnapshot()
+        peakStatus = await service.peakStatusSnapshot()
+    }
+
+    // MARK: - 模型中心：Freebucks 派生
+
+    /// 观测到 Freebucks 计费的账号（逐号展示与单价聚合用）。
+    var freebucksAccounts: [AccountUsageEntry] {
+        accountUsage.filter { $0.freebucksBalance != nil || $0.freebucksDailyRemaining != nil }
+    }
+
+    /// 是否已有账号观测到 Freebucks；旧计费（未进入灰度）时为 false。
+    var hasFreebucksData: Bool { !freebucksAccounts.isEmpty }
+
+    /// 模型当前会话单价（跨账号取最小值，与健康检查 billing 口径一致）；
+    /// 未计价（不在 meter 上）返回 nil。
+    func freebucksPrice(for modelID: String) -> Double? {
+        freebucksAccounts.compactMap { $0.freebucksPrices[modelID] }.min()
+    }
+
+    /// 按各账号当前余额可开的会话总数；免额度账号返回 nil（= 不限）。
+    /// 未计价或无观测数据返回 nil。
+    func freebucksAffordableSessions(for modelID: String) -> Int? {
+        guard let price = freebucksPrice(for: modelID), price > 0 else { return nil }
+        var total = 0.0
+        for entry in freebucksAccounts where entry.freebucksPrices[modelID] != nil {
+            if entry.freebucksQuotaExempt { return nil }
+            total += ((entry.freebucksBalance ?? 0) / price).rounded(.down)
+        }
+        return Int(total)
     }
 
     // MARK: - 共享轮询（AppModel 单一驱动）

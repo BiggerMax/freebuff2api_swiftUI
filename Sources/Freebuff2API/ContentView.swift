@@ -22,7 +22,7 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AppPalette.page)
+            .background(LiquidBackground())
         }
         .background(AppPalette.page)
         .overlay(alignment: .top) {
@@ -38,7 +38,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(noticeColor.opacity(0.3), lineWidth: 1)
@@ -131,8 +131,7 @@ private struct SidebarView: View {
                         .tag(AppModel.Route.settings)
                 }
                 .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
-            }
+                .scrollContentBackground(.hidden)            }
 
             Spacer(minLength: 0)
 
@@ -148,7 +147,7 @@ private struct SidebarView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(.regularMaterial)
+        .background(LiquidBackground())
     }
 }
 
@@ -360,6 +359,7 @@ struct MenuBarUsageView: View {
         }
         .padding(16)
         .frame(width: 390)
+        .background(LiquidBackground())
         // 弹层可见期间持有共享轮询；启动瞬间轮询 Task 会先刷一轮账号数据。
         .onAppear { model.startPolling() }
         .onDisappear { model.stopPolling() }

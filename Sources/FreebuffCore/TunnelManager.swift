@@ -437,10 +437,49 @@ public final class TunnelManager: @unchecked Sendable {
         } catch {
             return (-1, error.localizedDescription)
         }
-        process.waitUntilExit()
-        let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            + String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        // 先起读、再等退出：waitUntilExit 前不消费管道，子进程写满 pipe buffer 会
+        // 阻塞在 write 上永远不退出（死锁）。readabilityHandler 在后台线程消费，
+        // 等待循环用 run loop 轮询（而非 Thread.sleep）：既能在等待中派发
+        // handler 回调持续排空管道，又能在子进程退出后 ~20ms 内返回。
+        let outHandle = stdout.fileHandleForReading
+        let errHandle = stderr.fileHandleForReading
+        let outBuffer = LockedDataBuffer()
+        let errBuffer = LockedDataBuffer()
+        outHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            else { outBuffer.append(data) }
+        }
+        errHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            else { errBuffer.append(data) }
+        }
+        let deadline = Date().addingTimeInterval(30)
+        while process.isRunning && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        outHandle.readabilityHandler = nil
+        errHandle.readabilityHandler = nil
+        if process.isRunning {
+            process.terminate()
+            return (-1, "\(binary) timed out after 30s")
+        }
+        let output = String(decoding: outBuffer.snapshot(), as: UTF8.self)
+            + String(decoding: errBuffer.snapshot(), as: UTF8.self)
         return (process.terminationStatus, output)
+    }
+
+    /// runCLI 后台线程消费管道用的线程安全字节缓冲（Sendable）。
+    private final class LockedDataBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func append(_ bytes: Data) {
+            lock.lock(); data.append(bytes); lock.unlock()
+        }
+        func snapshot() -> Data {
+            lock.lock(); defer { lock.unlock() }; return data
+        }
     }
 
     /// Polls `isRunning` on the tunnel queue so exit detection never depends on

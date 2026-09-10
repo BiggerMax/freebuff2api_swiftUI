@@ -76,8 +76,10 @@ struct ModelCatalogFetcherTests {
             modelsText: Self.modelsText,
             stableIdsText: Self.stableIdsText
         )
-        // 选择器顺序优先（Luna → Flash → GLM），随后追加 root 映射中仍被保留的模型。
-        #expect(descriptors.map(\.id).prefix(3) == ["openai/gpt-5.6-luna", "deepseek/deepseek-v4-flash", "z-ai/glm-5.2"])
+        // 选择器顺序优先（Luna → Flash），随后追加 root 映射中仍被保留的模型。
+        // GLM 5.2 虽在选择器里，但已官方暂停（FREEBUFF_PAUSED_FREE_MODEL_IDS），
+        // 因此不再出现在目录中（见下方断言）。
+        #expect(descriptors.map(\.id).prefix(2) == ["openai/gpt-5.6-luna", "deepseek/deepseek-v4-flash"])
         // 实际模型名称来自官方 displayName。
         let flash = try #require(descriptors.first { $0.id == "deepseek/deepseek-v4-flash" })
         #expect(flash.displayName == "DeepSeek V4 Flash 07/31")
@@ -95,10 +97,10 @@ struct ModelCatalogFetcherTests {
         #expect(mimo.category == "standard")
         #expect(mimo.displayName == nil)
         #expect(mimo.group == "unlimited")
-        // 需邀请解锁的 GLM 5.2：premium 标志为 true → premium。
-        let glm = try #require(descriptors.first { $0.id == "z-ai/glm-5.2" })
-        #expect(glm.category == "premium")
-        #expect(glm.group == "premium")
+        // 需邀请解锁的 GLM 5.2：premium 标志为 true，但已随官方暂停名单下架
+        // （2026-09 官方 FREEBUFF_PAUSED_FREE_MODEL_IDS 含 FREEBUFF_GLM_V52_MODEL_ID）
+        // → 不进目录（与 workers 的 PAUSED_MODELS 默认值一致）。
+        #expect(!descriptors.contains { $0.id == "z-ai/glm-5.2" })
         // 非编码面模型（不在编码选择器、也不在内置验证列表）不进目录。
         // kimi 是 god-only / web-only，root 映射里有它但必须被过滤掉。
         #expect(!descriptors.contains { $0.id == "crof/kimi-k3-eco" })
@@ -151,5 +153,35 @@ struct ModelCatalogFetcherTests {
         // reset 回到内置基线。
         ModelCatalog.resetToBuiltin()
         #expect(ModelCatalog.local == ModelCatalog.builtin)
+    }
+}
+
+/// 状态栏/菜单栏模型简称：去掉版本号/日期 token，保留家族名。
+@Suite("ModelShortName")
+struct ModelShortNameTests {
+
+    @Test("displayName 去版本号保留家族名")
+    func stripsVersionTokens() {
+        func short(_ id: String, _ name: String) -> String {
+            ModelDescriptor(id: id, agent: "a", category: "standard", displayName: name).shortName
+        }
+        #expect(short("deepseek/deepseek-v4-flash", "DeepSeek V4 Flash 07/31") == "DeepSeek Flash")
+        #expect(short("z-ai/glm-5.3-flash", "GLM 5.3 Flash") == "GLM Flash")
+        #expect(short("openai/gpt-5.6-luna", "GPT-5.6 Luna") == "Luna")
+        #expect(short("mimo/mimo-v2.5", "MiMo 2.5") == "MiMo")
+        #expect(short("upstage/solar-pro4", "Solar Pro 4") == "Solar Pro")
+        #expect(short("meta/muse-spark-1.2-contributor", "Muse Spark 1.2") == "Muse Spark")
+    }
+
+    @Test("无 displayName 时退回 ID 末段")
+    func fallsBackToIDTail() {
+        let model = ModelDescriptor(id: "deepseek/deepseek-v4-flash", agent: "a", category: "standard")
+        #expect(model.shortName == "deepseek flash")
+    }
+
+    @Test("全是版本号时保留首个 token，不返回空串")
+    func keepsTokenWhenAllNumeric() {
+        let model = ModelDescriptor(id: "x/y", agent: "a", category: "standard", displayName: "5.6 07/31")
+        #expect(model.shortName == "5.6")
     }
 }
